@@ -29,6 +29,12 @@ interface DeclarationIndex {
 
 type RequiredStringLiteralPropertyMap = ReadonlyMap<string, string>;
 
+interface PublicUnionDescriptor {
+  readonly discriminatorFieldName: string;
+  readonly discriminatorValues: readonly string[];
+  readonly unionName: string;
+}
+
 export async function checkProject(
   input: TstsCheckProjectInput,
 ): Promise<TstsCheckResult> {
@@ -66,11 +72,17 @@ export async function checkProject(
     .getSourceFiles()
     .filter((sourceFile: ts.SourceFile): boolean => !sourceFile.isDeclarationFile);
   const declarationIndex: DeclarationIndex = buildDeclarationIndex(sourceFiles);
+  const publicUnionAnalysis: PublicUnionAnalysis = analyzePublicUnions({
+    declarationIndex,
+    sourceFiles,
+  });
+  diagnostics.push(...publicUnionAnalysis.diagnostics);
 
   for (const sourceFile of sourceFiles) {
     diagnostics.push(
-      ...checkSourceFilePublicUnionDiscriminators({
-        declarationIndex,
+      ...checkSourceFilePublicUnionDispatch({
+        checker: program.getTypeChecker(),
+        publicUnionDescriptors: publicUnionAnalysis.publicUnionDescriptors,
         sourceFile,
       }),
     );
@@ -137,41 +149,61 @@ function buildDeclarationIndex(
   return { interfaces, typeAliases };
 }
 
-function checkSourceFilePublicUnionDiscriminators(input: {
+interface PublicUnionAnalysis {
+  readonly diagnostics: readonly TstsDiagnostic[];
+  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+}
+
+function analyzePublicUnions(input: {
   readonly declarationIndex: DeclarationIndex;
-  readonly sourceFile: ts.SourceFile;
-}): readonly TstsDiagnostic[] {
+  readonly sourceFiles: readonly ts.SourceFile[];
+}): PublicUnionAnalysis {
   const diagnostics: TstsDiagnostic[] = [];
+  const publicUnionDescriptors: Map<string, PublicUnionDescriptor> = new Map();
 
-  for (const statement of input.sourceFile.statements) {
-    if (
-      ts.isTypeAliasDeclaration(statement) &&
-      isExportedDeclaration(statement) &&
-      ts.isUnionTypeNode(statement.type)
-    ) {
-      const diagnostic: TstsDiagnostic | undefined =
-        checkPublicUnionDiscriminator({
-          declarationIndex: input.declarationIndex,
-          sourceFile: input.sourceFile,
-          typeAlias: statement,
-          unionTypeNode: statement.type,
-        });
+  for (const sourceFile of input.sourceFiles) {
+    for (const statement of sourceFile.statements) {
+      if (
+        ts.isTypeAliasDeclaration(statement) &&
+        isExportedDeclaration(statement) &&
+        ts.isUnionTypeNode(statement.type)
+      ) {
+        const analysisResult: PublicUnionDiscriminatorAnalysisResult =
+          analyzePublicUnionDiscriminator({
+            declarationIndex: input.declarationIndex,
+            sourceFile,
+            typeAlias: statement,
+            unionTypeNode: statement.type,
+          });
 
-      if (diagnostic !== undefined) {
-        diagnostics.push(diagnostic);
+        if (analysisResult.diagnostic !== undefined) {
+          diagnostics.push(analysisResult.diagnostic);
+        }
+
+        if (analysisResult.publicUnionDescriptor !== undefined) {
+          publicUnionDescriptors.set(
+            analysisResult.publicUnionDescriptor.unionName,
+            analysisResult.publicUnionDescriptor,
+          );
+        }
       }
     }
   }
 
-  return diagnostics;
+  return { diagnostics, publicUnionDescriptors };
 }
 
-function checkPublicUnionDiscriminator(input: {
+interface PublicUnionDiscriminatorAnalysisResult {
+  readonly diagnostic?: TstsDiagnostic | undefined;
+  readonly publicUnionDescriptor?: PublicUnionDescriptor | undefined;
+}
+
+function analyzePublicUnionDiscriminator(input: {
   readonly declarationIndex: DeclarationIndex;
   readonly sourceFile: ts.SourceFile;
   readonly typeAlias: ts.TypeAliasDeclaration;
   readonly unionTypeNode: ts.UnionTypeNode;
-}): TstsDiagnostic | undefined {
+}): PublicUnionDiscriminatorAnalysisResult {
   const variants: RequiredStringLiteralPropertyMap[] = [];
 
   for (const typeNode of input.unionTypeNode.types) {
@@ -183,21 +215,29 @@ function checkPublicUnionDiscriminator(input: {
       });
 
     if (variant === undefined) {
-      return undefined;
+      return {};
     }
 
     variants.push(variant);
   }
 
   if (variants.length < 2) {
-    return undefined;
+    return {};
   }
 
   const discriminatorAnalysis: DiscriminatorAnalysis =
     analyzeDiscriminatorCandidates(variants);
 
   if (discriminatorAnalysis.validDiscriminator !== undefined) {
-    return undefined;
+    return {
+      publicUnionDescriptor: {
+        discriminatorFieldName: discriminatorAnalysis.validDiscriminator
+          .fieldName,
+        discriminatorValues: discriminatorAnalysis.validDiscriminator
+          .literalValues,
+        unionName: input.typeAlias.name.text,
+      },
+    };
   }
 
   const location: ts.LineAndCharacter =
@@ -206,15 +246,17 @@ function checkPublicUnionDiscriminator(input: {
     );
 
   return {
-    column: location.character + 1,
-    filePath: input.sourceFile.fileName,
-    line: location.line + 1,
-    message: formatDiscriminatorFailureMessage({
-      analysis: discriminatorAnalysis,
-      unionName: input.typeAlias.name.text,
-    }),
-    ruleId: 'public-union-discriminator',
-    severity: 'error',
+    diagnostic: {
+      column: location.character + 1,
+      filePath: input.sourceFile.fileName,
+      line: location.line + 1,
+      message: formatDiscriminatorFailureMessage({
+        analysis: discriminatorAnalysis,
+        unionName: input.typeAlias.name.text,
+      }),
+      ruleId: 'public-union-discriminator',
+      severity: 'error',
+    },
   };
 }
 
@@ -412,12 +454,17 @@ function getStringLiteralTypeValue(typeNode: ts.TypeNode): string | undefined {
 
 interface DiscriminatorAnalysis {
   readonly candidateFailures: readonly DiscriminatorCandidateFailure[];
-  readonly validDiscriminator?: string | undefined;
+  readonly validDiscriminator?: ValidDiscriminator | undefined;
 }
 
 interface DiscriminatorCandidateFailure {
   readonly duplicateValues: ReadonlyMap<string, number>;
   readonly fieldName: string;
+}
+
+interface ValidDiscriminator {
+  readonly fieldName: string;
+  readonly literalValues: readonly string[];
 }
 
 function analyzeDiscriminatorCandidates(
@@ -453,7 +500,10 @@ function analyzeDiscriminatorCandidates(
     if (duplicateValues.size === 0 && valueCounts.size === variants.length) {
       return {
         candidateFailures,
-        validDiscriminator: fieldName,
+        validDiscriminator: {
+          fieldName,
+          literalValues: [...valueCounts.keys()],
+        },
       };
     }
 
@@ -464,6 +514,203 @@ function analyzeDiscriminatorCandidates(
   }
 
   return { candidateFailures };
+}
+
+function checkSourceFilePublicUnionDispatch(input: {
+  readonly checker: ts.TypeChecker;
+  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+  readonly sourceFile: ts.SourceFile;
+}): readonly TstsDiagnostic[] {
+  const diagnostics: TstsDiagnostic[] = [];
+
+  function visit(node: ts.Node): void {
+    if (ts.isSwitchStatement(node)) {
+      const diagnostic: TstsDiagnostic | undefined =
+        checkPublicUnionSwitchStatement({
+          checker: input.checker,
+          publicUnionDescriptors: input.publicUnionDescriptors,
+          sourceFile: input.sourceFile,
+          switchStatement: node,
+        });
+
+      if (diagnostic !== undefined) {
+        diagnostics.push(diagnostic);
+      }
+    }
+
+    if (ts.isIfStatement(node)) {
+      const diagnostic: TstsDiagnostic | undefined =
+        checkPublicUnionIfStatement({
+          checker: input.checker,
+          ifStatement: node,
+          publicUnionDescriptors: input.publicUnionDescriptors,
+          sourceFile: input.sourceFile,
+        });
+
+      if (diagnostic !== undefined) {
+        diagnostics.push(diagnostic);
+      }
+    }
+
+    ts.forEachChild(node, visit);
+  }
+
+  visit(input.sourceFile);
+
+  return diagnostics;
+}
+
+function checkPublicUnionSwitchStatement(input: {
+  readonly checker: ts.TypeChecker;
+  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+  readonly sourceFile: ts.SourceFile;
+  readonly switchStatement: ts.SwitchStatement;
+}): TstsDiagnostic | undefined {
+  if (!ts.isPropertyAccessExpression(input.switchStatement.expression)) {
+    return undefined;
+  }
+
+  const descriptor: PublicUnionDescriptor | undefined =
+    getPublicUnionDescriptorForPropertyAccess({
+      checker: input.checker,
+      propertyAccessExpression: input.switchStatement.expression,
+      publicUnionDescriptors: input.publicUnionDescriptors,
+    });
+
+  if (descriptor === undefined) {
+    return undefined;
+  }
+
+  const handledValues: Set<string> = new Set();
+
+  for (const clause of input.switchStatement.caseBlock.clauses) {
+    if (
+      ts.isCaseClause(clause) &&
+      ts.isStringLiteral(clause.expression)
+    ) {
+      handledValues.add(clause.expression.text);
+    }
+  }
+
+  const missingValues: readonly string[] = descriptor.discriminatorValues.filter(
+    (literalValue: string): boolean => !handledValues.has(literalValue),
+  );
+
+  if (missingValues.length === 0) {
+    return undefined;
+  }
+
+  const location: ts.LineAndCharacter =
+    input.sourceFile.getLineAndCharacterOfPosition(
+      input.switchStatement.expression.getStart(input.sourceFile),
+    );
+
+  return {
+    column: location.character + 1,
+    filePath: input.sourceFile.fileName,
+    line: location.line + 1,
+    message: `Switch over public union ${descriptor.unionName}.${descriptor.discriminatorFieldName} must handle every variant. Missing cases: ${missingValues.join(', ')}.`,
+    ruleId: 'public-union-exhaustive-dispatch',
+    severity: 'error',
+  };
+}
+
+function checkPublicUnionIfStatement(input: {
+  readonly checker: ts.TypeChecker;
+  readonly ifStatement: ts.IfStatement;
+  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+  readonly sourceFile: ts.SourceFile;
+}): TstsDiagnostic | undefined {
+  const propertyAccessExpression: ts.PropertyAccessExpression | undefined =
+    getComparedPropertyAccessExpression(input.ifStatement.expression);
+
+  if (propertyAccessExpression === undefined) {
+    return undefined;
+  }
+
+  const descriptor: PublicUnionDescriptor | undefined =
+    getPublicUnionDescriptorForPropertyAccess({
+      checker: input.checker,
+      propertyAccessExpression,
+      publicUnionDescriptors: input.publicUnionDescriptors,
+    });
+
+  if (descriptor === undefined) {
+    return undefined;
+  }
+
+  const location: ts.LineAndCharacter =
+    input.sourceFile.getLineAndCharacterOfPosition(
+      input.ifStatement.expression.getStart(input.sourceFile),
+    );
+
+  return {
+    column: location.character + 1,
+    filePath: input.sourceFile.fileName,
+    line: location.line + 1,
+    message: `Dispatch over public union ${descriptor.unionName}.${descriptor.discriminatorFieldName} must use an exhaustive switch, not an if statement.`,
+    ruleId: 'public-union-exhaustive-dispatch',
+    severity: 'error',
+  };
+}
+
+function getComparedPropertyAccessExpression(
+  expression: ts.Expression,
+): ts.PropertyAccessExpression | undefined {
+  if (!ts.isBinaryExpression(expression)) {
+    return undefined;
+  }
+
+  if (
+    expression.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+    expression.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken
+  ) {
+    return undefined;
+  }
+
+  if (
+    ts.isPropertyAccessExpression(expression.left) &&
+    ts.isStringLiteral(expression.right)
+  ) {
+    return expression.left;
+  }
+
+  if (
+    ts.isPropertyAccessExpression(expression.right) &&
+    ts.isStringLiteral(expression.left)
+  ) {
+    return expression.right;
+  }
+
+  return undefined;
+}
+
+function getPublicUnionDescriptorForPropertyAccess(input: {
+  readonly checker: ts.TypeChecker;
+  readonly propertyAccessExpression: ts.PropertyAccessExpression;
+  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+}): PublicUnionDescriptor | undefined {
+  const receiverType: ts.Type = input.checker.getTypeAtLocation(
+    input.propertyAccessExpression.expression,
+  );
+  const unionName: string | undefined =
+    receiverType.aliasSymbol?.getName() ??
+    input.checker.typeToString(receiverType);
+  const descriptor: PublicUnionDescriptor | undefined =
+    input.publicUnionDescriptors.get(unionName);
+
+  if (descriptor === undefined) {
+    return undefined;
+  }
+
+  if (
+    input.propertyAccessExpression.name.text !==
+    descriptor.discriminatorFieldName
+  ) {
+    return undefined;
+  }
+
+  return descriptor;
 }
 
 function formatDiscriminatorFailureMessage(input: {
