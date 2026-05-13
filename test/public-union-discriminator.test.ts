@@ -81,6 +81,29 @@ describe('public union discriminator rule', (): void => {
     assert.match(diagnostic.message, /No required string-literal field/u);
   });
 
+  it('explains shared required fields that are not literal in every variant', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface USAddress {
+        readonly country: 'US';
+        readonly line_1: string;
+      }
+
+      export interface OtherAddress {
+        readonly country: string;
+        readonly line_1: string;
+      }
+
+      export type PostalAddress = USAddress | OtherAddress;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.match(diagnostic.message, /PostalAddress/u);
+    assert.match(diagnostic.message, /"country" is not a string literal/u);
+    assert.match(diagnostic.message, /1 variant/u);
+  });
+
   it('rejects optional discriminator fields', async (): Promise<void> => {
     const projectPath: string = await createFixtureProject(`
       export interface RawAchPaymentRequest {

@@ -27,7 +27,11 @@ interface DeclarationIndex {
   readonly typeAliases: ReadonlyMap<string, ts.TypeAliasDeclaration>;
 }
 
-type RequiredStringLiteralPropertyMap = ReadonlyMap<string, string>;
+interface RequiredProperty {
+  readonly literalValue?: string | undefined;
+}
+
+type RequiredPropertyMap = ReadonlyMap<string, RequiredProperty>;
 
 interface PublicUnionDescriptor {
   readonly discriminatorFieldName: string;
@@ -204,11 +208,11 @@ function analyzePublicUnionDiscriminator(input: {
   readonly typeAlias: ts.TypeAliasDeclaration;
   readonly unionTypeNode: ts.UnionTypeNode;
 }): PublicUnionDiscriminatorAnalysisResult {
-  const variants: RequiredStringLiteralPropertyMap[] = [];
+  const variants: RequiredPropertyMap[] = [];
 
   for (const typeNode of input.unionTypeNode.types) {
-    const variant: RequiredStringLiteralPropertyMap | undefined =
-      collectRequiredStringLiteralProperties({
+    const variant: RequiredPropertyMap | undefined =
+      collectRequiredProperties({
         declarationIndex: input.declarationIndex,
         typeNode,
         visitedTypeNames: new Set(),
@@ -266,11 +270,11 @@ interface CollectRequiredStringLiteralPropertiesInput {
   readonly visitedTypeNames: ReadonlySet<string>;
 }
 
-function collectRequiredStringLiteralProperties(
+function collectRequiredProperties(
   input: CollectRequiredStringLiteralPropertiesInput,
-): RequiredStringLiteralPropertyMap | undefined {
+): RequiredPropertyMap | undefined {
   if (ts.isParenthesizedTypeNode(input.typeNode)) {
-    return collectRequiredStringLiteralProperties({
+    return collectRequiredProperties({
       ...input,
       typeNode: input.typeNode.type,
     });
@@ -293,17 +297,17 @@ function collectRequiredStringLiteralProperties(
 
 function collectPropertiesFromIntersection(
   input: CollectRequiredStringLiteralPropertiesInput,
-): RequiredStringLiteralPropertyMap | undefined {
+): RequiredPropertyMap | undefined {
   if (!ts.isIntersectionTypeNode(input.typeNode)) {
     return undefined;
   }
 
   const intersectionTypeNode: ts.IntersectionTypeNode = input.typeNode;
-  const properties: Map<string, string> = new Map();
+  const properties: Map<string, RequiredProperty> = new Map();
 
   for (const typeNode of intersectionTypeNode.types) {
-    const memberProperties: RequiredStringLiteralPropertyMap | undefined =
-      collectRequiredStringLiteralProperties({
+    const memberProperties: RequiredPropertyMap | undefined =
+      collectRequiredProperties({
         ...input,
         typeNode,
       });
@@ -312,8 +316,8 @@ function collectPropertiesFromIntersection(
       return undefined;
     }
 
-    for (const [propertyName, literalValue] of memberProperties) {
-      properties.set(propertyName, literalValue);
+    for (const [propertyName, property] of memberProperties) {
+      properties.set(propertyName, property);
     }
   }
 
@@ -322,7 +326,7 @@ function collectPropertiesFromIntersection(
 
 function collectPropertiesFromTypeReference(
   input: CollectRequiredStringLiteralPropertiesInput,
-): RequiredStringLiteralPropertyMap | undefined {
+): RequiredPropertyMap | undefined {
   if (!ts.isTypeReferenceNode(input.typeNode)) {
     return undefined;
   }
@@ -357,7 +361,7 @@ function collectPropertiesFromTypeReference(
     input.declarationIndex.typeAliases.get(typeName);
 
   if (typeAliasDeclaration !== undefined) {
-    return collectRequiredStringLiteralProperties({
+    return collectRequiredProperties({
       declarationIndex: input.declarationIndex,
       typeNode: typeAliasDeclaration.type,
       visitedTypeNames,
@@ -371,8 +375,8 @@ function collectPropertiesFromInterface(input: {
   readonly declarationIndex: DeclarationIndex;
   readonly interfaceDeclaration: ts.InterfaceDeclaration;
   readonly visitedTypeNames: ReadonlySet<string>;
-}): RequiredStringLiteralPropertyMap | undefined {
-  const properties: Map<string, string> = new Map();
+}): RequiredPropertyMap | undefined {
+  const properties: Map<string, RequiredProperty> = new Map();
 
   for (const heritageClause of input.interfaceDeclaration.heritageClauses ?? []) {
     for (const heritageType of heritageClause.types) {
@@ -380,8 +384,8 @@ function collectPropertiesFromInterface(input: {
         return undefined;
       }
 
-      const inheritedProperties: RequiredStringLiteralPropertyMap | undefined =
-        collectRequiredStringLiteralProperties({
+      const inheritedProperties: RequiredPropertyMap | undefined =
+        collectRequiredProperties({
           declarationIndex: input.declarationIndex,
           typeNode: ts.factory.createTypeReferenceNode(
             heritageType.expression.text,
@@ -393,16 +397,16 @@ function collectPropertiesFromInterface(input: {
         return undefined;
       }
 
-      for (const [propertyName, literalValue] of inheritedProperties) {
-        properties.set(propertyName, literalValue);
+      for (const [propertyName, property] of inheritedProperties) {
+        properties.set(propertyName, property);
       }
     }
   }
 
-  for (const [propertyName, literalValue] of collectPropertiesFromMembers(
+  for (const [propertyName, property] of collectPropertiesFromMembers(
     input.interfaceDeclaration.members,
   )) {
-    properties.set(propertyName, literalValue);
+    properties.set(propertyName, property);
   }
 
   return properties;
@@ -410,8 +414,8 @@ function collectPropertiesFromInterface(input: {
 
 function collectPropertiesFromMembers(
   members: ts.NodeArray<ts.TypeElement>,
-): RequiredStringLiteralPropertyMap {
-  const properties: Map<string, string> = new Map();
+): RequiredPropertyMap {
+  const properties: Map<string, RequiredProperty> = new Map();
 
   for (const member of members) {
     if (
@@ -424,8 +428,8 @@ function collectPropertiesFromMembers(
         member.type,
       );
 
-      if (propertyName !== undefined && literalValue !== undefined) {
-        properties.set(propertyName, literalValue);
+      if (propertyName !== undefined) {
+        properties.set(propertyName, { literalValue });
       }
     }
   }
@@ -460,6 +464,7 @@ interface DiscriminatorAnalysis {
 interface DiscriminatorCandidateFailure {
   readonly duplicateValues: ReadonlyMap<string, number>;
   readonly fieldName: string;
+  readonly nonLiteralVariantCount: number;
 }
 
 interface ValidDiscriminator {
@@ -468,11 +473,11 @@ interface ValidDiscriminator {
 }
 
 function analyzeDiscriminatorCandidates(
-  variants: readonly RequiredStringLiteralPropertyMap[],
+  variants: readonly RequiredPropertyMap[],
 ): DiscriminatorAnalysis {
   const candidateFieldNames: string[] = [...variants[0]?.keys() ?? []].filter(
     (fieldName: string): boolean =>
-      variants.every((variant: RequiredStringLiteralPropertyMap): boolean =>
+      variants.every((variant: RequiredPropertyMap): boolean =>
         variant.has(fieldName),
       ),
   );
@@ -480,12 +485,16 @@ function analyzeDiscriminatorCandidates(
 
   for (const fieldName of candidateFieldNames) {
     const valueCounts: Map<string, number> = new Map();
+    let nonLiteralVariantCount: number = 0;
 
     for (const variant of variants) {
-      const literalValue: string | undefined = variant.get(fieldName);
+      const property: RequiredProperty | undefined = variant.get(fieldName);
+      const literalValue: string | undefined = property?.literalValue;
 
       if (literalValue !== undefined) {
         valueCounts.set(literalValue, (valueCounts.get(literalValue) ?? 0) + 1);
+      } else {
+        nonLiteralVariantCount += 1;
       }
     }
 
@@ -497,7 +506,11 @@ function analyzeDiscriminatorCandidates(
       }),
     );
 
-    if (duplicateValues.size === 0 && valueCounts.size === variants.length) {
+    if (
+      nonLiteralVariantCount === 0 &&
+      duplicateValues.size === 0 &&
+      valueCounts.size === variants.length
+    ) {
       return {
         candidateFailures,
         validDiscriminator: {
@@ -507,10 +520,13 @@ function analyzeDiscriminatorCandidates(
       };
     }
 
-    candidateFailures.push({
-      duplicateValues,
-      fieldName,
-    });
+    if (valueCounts.size > 0) {
+      candidateFailures.push({
+        duplicateValues,
+        fieldName,
+        nonLiteralVariantCount,
+      });
+    }
   }
 
   return { candidateFailures };
@@ -723,20 +739,34 @@ function formatDiscriminatorFailureMessage(input: {
 
   const candidateSummaries: string = input.analysis.candidateFailures
     .map((failure: DiscriminatorCandidateFailure): string => {
-      if (failure.duplicateValues.size === 0) {
+      const failureReasons: string[] = [];
+
+      if (failure.nonLiteralVariantCount > 0) {
+        const variantWord: string =
+          failure.nonLiteralVariantCount === 1 ? 'variant' : 'variants';
+        failureReasons.push(
+          `is not a string literal in ${failure.nonLiteralVariantCount} ${variantWord}`,
+        );
+      }
+
+      if (failure.duplicateValues.size > 0) {
+        const duplicateSummary: string = [...failure.duplicateValues]
+          .map((entry: readonly [string, number]): string => {
+            const literalValue: string = entry[0];
+            const occurrenceCount: number = entry[1];
+
+            return `"${literalValue}" appears in ${occurrenceCount} variants`;
+          })
+          .join(', ');
+
+        failureReasons.push(`reuses ${duplicateSummary}`);
+      }
+
+      if (failureReasons.length === 0) {
         return `"${failure.fieldName}" is present in every variant but does not uniquely identify all variants`;
       }
 
-      const duplicateSummary: string = [...failure.duplicateValues]
-        .map((entry: readonly [string, number]): string => {
-          const literalValue: string = entry[0];
-          const occurrenceCount: number = entry[1];
-
-          return `"${literalValue}" appears in ${occurrenceCount} variants`;
-        })
-        .join(', ');
-
-      return `"${failure.fieldName}" reuses ${duplicateSummary}`;
+      return `"${failure.fieldName}" ${failureReasons.join(' and ')}`;
     })
     .join('; ');
 
