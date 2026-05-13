@@ -1,0 +1,26 @@
+{
+  "name": "tsts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "tsts": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "check": "pnpm typecheck && pnpm test",
+    "test": "pnpm build && node --test dist/test/**/*.test.js",
+    "tsts": "node dist/src/cli.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "25.7.0",
+    "typescript": "6.0.3"
+  }
+}
