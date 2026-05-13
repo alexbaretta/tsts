@@ -1,0 +1,185 @@
+import { mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import assert from 'node:assert/strict';
+import { describe, it } from 'node:test';
+
+import { checkProject } from '../src/index.js';
+import type { TstsCheckResult, TstsDiagnostic } from '../src/index.js';
+
+describe('public union discriminator rule', (): void => {
+  it('accepts a valid discriminated public union', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface RawAchPaymentRequest {
+        readonly request_kind: 'raw_ach';
+        readonly type: 'ach';
+        readonly account: string;
+      }
+
+      export interface StoredAchPaymentRequest {
+        readonly request_kind: 'stored_ach';
+        readonly type: 'ach';
+        readonly stored_payment_method_id: string;
+      }
+
+      // Discriminator: request_kind
+      export type PaymentRequest =
+        | RawAchPaymentRequest
+        | StoredAchPaymentRequest;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+
+    assert.deepEqual(result.diagnostics, []);
+  });
+
+  it('rejects a public union with duplicate discriminator values', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface RawAchPaymentRequest {
+        readonly type: 'ach';
+        readonly account: string;
+      }
+
+      export interface StoredAchPaymentRequest {
+        readonly type: 'ach';
+        readonly stored_payment_method_id: string;
+      }
+
+      export type PaymentRequest =
+        | RawAchPaymentRequest
+        | StoredAchPaymentRequest;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.equal(diagnostic.ruleId, 'public-union-discriminator');
+    assert.match(diagnostic.message, /PaymentRequest/u);
+    assert.match(diagnostic.message, /"type" reuses/u);
+    assert.match(diagnostic.message, /"ach" appears in 2 variants/u);
+  });
+
+  it('rejects a public union with no shared required literal field', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface RawAchPaymentRequest {
+        readonly request_kind: 'raw_ach';
+        readonly account: string;
+      }
+
+      export interface StoredAchPaymentRequest {
+        readonly stored_payment_method_id: string;
+      }
+
+      export type PaymentRequest =
+        | RawAchPaymentRequest
+        | StoredAchPaymentRequest;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.match(diagnostic.message, /No required string-literal field/u);
+  });
+
+  it('rejects optional discriminator fields', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface RawAchPaymentRequest {
+        readonly request_kind?: 'raw_ach';
+        readonly account: string;
+      }
+
+      export interface StoredAchPaymentRequest {
+        readonly request_kind: 'stored_ach';
+        readonly stored_payment_method_id: string;
+      }
+
+      export type PaymentRequest =
+        | RawAchPaymentRequest
+        | StoredAchPaymentRequest;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.match(diagnostic.message, /No required string-literal field/u);
+  });
+
+  it('ignores non-object unions outside the rule scope', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export type StringOrNumber = string | number;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+
+    assert.deepEqual(result.diagnostics, []);
+  });
+
+  it('reports every non-fatal violation', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface FirstA {
+        readonly type: 'shared';
+      }
+
+      export interface FirstB {
+        readonly type: 'shared';
+      }
+
+      export type FirstRequest = FirstA | FirstB;
+
+      export interface SecondA {
+        readonly kind: 'shared';
+      }
+
+      export interface SecondB {
+        readonly kind: 'shared';
+      }
+
+      export type SecondRequest = SecondA | SecondB;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+
+    assert.equal(result.diagnostics.length, 2);
+    assert.match(result.diagnostics[0]?.message ?? '', /FirstRequest/u);
+    assert.match(result.diagnostics[1]?.message ?? '', /SecondRequest/u);
+  });
+});
+
+async function createFixtureProject(sourceText: string): Promise<string> {
+  const fixtureDirectory: string = await mkdtemp(
+    path.join(tmpdir(), 'tsts-fixture-'),
+  );
+  const sourcePath: string = path.join(fixtureDirectory, 'contract.ts');
+  const projectPath: string = path.join(fixtureDirectory, 'tsconfig.json');
+
+  await writeFile(sourcePath, sourceText);
+  await writeFile(
+    projectPath,
+    [
+      '{',
+      '  "compilerOptions": {',
+      '    "exactOptionalPropertyTypes": true,',
+      '    "module": "NodeNext",',
+      '    "moduleResolution": "NodeNext",',
+      '    "strict": true,',
+      '    "target": "ES2024"',
+      '  },',
+      '  "include": ["contract.ts"]',
+      '}',
+      '',
+    ].join('\n'),
+  );
+
+  return projectPath;
+}
+
+function singleDiagnostic(result: TstsCheckResult): TstsDiagnostic {
+  assert.equal(result.diagnostics.length, 1);
+
+  const diagnostic: TstsDiagnostic | undefined = result.diagnostics[0];
+  if (diagnostic === undefined) {
+    throw new Error('Expected one diagnostic.');
+  }
+
+  return diagnostic;
+}
