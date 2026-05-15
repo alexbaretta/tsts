@@ -59,6 +59,97 @@ describe('public union discriminator rule', (): void => {
     assert.match(diagnostic.message, /"ach" appears in 2 variants/u);
   });
 
+  it('rejects the old unsafe TakePaymentRequest shape', async ():
+    Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface TerminalCardTakePaymentRequest {
+        readonly type: 'card';
+        readonly terminal_id: string;
+      }
+
+      export interface UserInitiatedCardTakePaymentRequest {
+        readonly type: 'card';
+        readonly payment_link_recipient: string;
+      }
+
+      export interface AchTakePaymentRequest {
+        readonly type: 'ach';
+        readonly account_number: string;
+      }
+
+      export interface StoredAchTakePaymentRequest {
+        readonly type: 'ach';
+        readonly stored_payment_method_id: string;
+      }
+
+      export type TakePaymentRequest =
+        | TerminalCardTakePaymentRequest
+        | UserInitiatedCardTakePaymentRequest
+        | AchTakePaymentRequest
+        | StoredAchTakePaymentRequest;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.equal(diagnostic.ruleId, 'public-union-discriminator');
+    assert.match(diagnostic.message, /TakePaymentRequest/u);
+    assert.match(diagnostic.message, /"type" reuses/u);
+    assert.match(diagnostic.message, /"card" appears in 2 variants/u);
+    assert.match(diagnostic.message, /"ach" appears in 2 variants/u);
+  });
+
+  it('accepts PAAPI marketplace payment row result variants', async ():
+    Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface PaapiMarketplacePaymentSucceededRow {
+        readonly rowResultKind: 'succeeded';
+        readonly paymentId: string;
+      }
+
+      export interface PaapiMarketplacePaymentFailedRow {
+        readonly rowResultKind: 'failed';
+        readonly errorCode: string;
+      }
+
+      // Discriminator: rowResultKind
+      export type PaapiMarketplacePaymentBatchRowResult =
+        | PaapiMarketplacePaymentSucceededRow
+        | PaapiMarketplacePaymentFailedRow;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+
+    assert.deepEqual(result.diagnostics, []);
+  });
+
+  it('rejects ambiguous PAAPI marketplace payment variants', async ():
+    Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface PaapiCardMarketplacePaymentRequest {
+        readonly paymentType: 'card';
+        readonly cardTokenId: string;
+      }
+
+      export interface PaapiStoredCardMarketplacePaymentRequest {
+        readonly paymentType: 'card';
+        readonly storedPaymentMethodId: string;
+      }
+
+      export type PaapiMarketplacePaymentRequest =
+        | PaapiCardMarketplacePaymentRequest
+        | PaapiStoredCardMarketplacePaymentRequest;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.equal(diagnostic.ruleId, 'public-union-discriminator');
+    assert.match(diagnostic.message, /PaapiMarketplacePaymentRequest/u);
+    assert.match(diagnostic.message, /"paymentType" reuses/u);
+    assert.match(diagnostic.message, /"card" appears in 2 variants/u);
+  });
+
   it('rejects a public union with no shared required literal field', async (): Promise<void> => {
     const projectPath: string = await createFixtureProject(`
       export interface RawAchPaymentRequest {
