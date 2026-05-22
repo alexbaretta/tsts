@@ -61,5 +61,39 @@ Run the CLI:
 pnpm tsts --project tsconfig.json
 ```
 
-The initial CLI returns a successful empty report. Rule
-implementation starts after the project skeleton is in place.
+Run unused-code reachability analysis for a monorepo:
+
+```bash
+pnpm tsts --config ../../tsts.json
+```
+
+The config file may also enable repo-agnostic rule families:
+
+```json
+{
+  "noAliasing": {
+    "enabled": true,
+    "severity": "warning"
+  },
+  "unusedCode": {
+    "severity": "warning"
+  },
+  "workspaces": [
+    {
+      "projectPath": "packages/example/tsconfig.json",
+      "entrypoints": ["src/index.ts"]
+    }
+  ]
+}
+```
+
+`noAliasing.enabled` reports named import and named export specifiers that rename
+a symbol with `as`, for example `import { Foo as Bar } from './types.js'`.
+
+The config file declares TypeScript workspaces. Workspaces with
+`entrypoints` seed reachability from those files. Workspaces without
+entrypoints are private modules: their declarations are reachable only
+when another configured workspace imports and uses them.
+
+Diagnostics are printed as file/line entries and the CLI exits non-zero
+when violations are found.

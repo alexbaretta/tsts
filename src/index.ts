@@ -1,804 +1,2084 @@
 import path from 'node:path';
+import { readFile } from 'node:fs/promises';
 
 import ts from 'typescript';
 
 export type TstsDiagnosticSeverity = 'error' | 'warning';
 
 export interface TstsDiagnostic {
-  readonly column?: number | undefined;
-  readonly filePath?: string | undefined;
-  readonly line?: number | undefined;
-  readonly message: string;
-  readonly ruleId: string;
-  readonly severity: TstsDiagnosticSeverity;
+    readonly column?: number | undefined;
+    readonly filePath?: string | undefined;
+    readonly line?: number | undefined;
+    readonly message: string;
+    readonly ruleId: string;
+    readonly severity: TstsDiagnosticSeverity;
 }
 
 export interface TstsCheckProjectInput {
-  readonly projectPath: string;
+    readonly configPath?: string | undefined;
+    readonly projectPath?: string | undefined;
+}
+
+export interface TstsWorkspaceConfig {
+    readonly entrypoints?: readonly string[] | undefined;
+    readonly name?: string | undefined;
+    readonly packageName?: string | undefined;
+    readonly projectPath: string;
+}
+
+export interface TstsConfig {
+    readonly noAliasing?: TstsNoAliasingConfig | undefined;
+    readonly unusedCode?: TstsUnusedCodeConfig | undefined;
+    readonly workspaces: readonly TstsWorkspaceConfig[];
+}
+
+export interface TstsNoAliasingConfig {
+    readonly enabled?: boolean | undefined;
+    readonly severity?: TstsDiagnosticSeverity | undefined;
+}
+
+export interface TstsUnusedCodeConfig {
+    readonly severity?: TstsDiagnosticSeverity | undefined;
 }
 
 export interface TstsCheckResult {
-  readonly checkedFileCount: number;
-  readonly diagnostics: readonly TstsDiagnostic[];
+    readonly checkedFileCount: number;
+    readonly diagnostics: readonly TstsDiagnostic[];
 }
 
 interface DeclarationIndex {
-  readonly interfaces: ReadonlyMap<string, ts.InterfaceDeclaration>;
-  readonly typeAliases: ReadonlyMap<string, ts.TypeAliasDeclaration>;
+    readonly interfaces: ReadonlyMap<string, ts.InterfaceDeclaration>;
+    readonly typeAliases: ReadonlyMap<string, ts.TypeAliasDeclaration>;
 }
 
 interface RequiredProperty {
-  readonly literalValue?: string | undefined;
+    readonly literalValue?: string | undefined;
 }
 
 type RequiredPropertyMap = ReadonlyMap<string, RequiredProperty>;
 
 interface PublicUnionDescriptor {
-  readonly discriminatorFieldName: string;
-  readonly discriminatorValues: readonly string[];
-  readonly unionName: string;
+    readonly discriminatorFieldName: string;
+    readonly discriminatorValues: readonly string[];
+    readonly unionName: string;
 }
 
-export async function checkProject(
-  input: TstsCheckProjectInput,
-): Promise<TstsCheckResult> {
-  const diagnostics: TstsDiagnostic[] = [];
-  const parsedCommandLine: ts.ParsedCommandLine | undefined =
-    ts.getParsedCommandLineOfConfigFile(
-      path.resolve(input.projectPath),
-      {},
-      {
-        fileExists: ts.sys.fileExists,
-        getCurrentDirectory: ts.sys.getCurrentDirectory,
-        onUnRecoverableConfigFileDiagnostic: (
-          diagnostic: ts.Diagnostic,
-        ): void => {
-          diagnostics.push(toTstsDiagnostic(diagnostic));
-        },
-        readDirectory: ts.sys.readDirectory,
-        readFile: ts.sys.readFile,
-        useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
-      },
-    );
+export async function checkProject(input: TstsCheckProjectInput): Promise<TstsCheckResult> {
+    const diagnostics: TstsDiagnostic[] = [];
+    let checkedFileCount: number = 0;
+    const projectPath: string | undefined =
+        input.projectPath ?? (input.configPath === undefined ? 'tsconfig.json' : undefined);
 
-  if (parsedCommandLine === undefined) {
+    const parsedCommandLine: ts.ParsedCommandLine | undefined =
+        projectPath === undefined
+            ? undefined
+            : ts.getParsedCommandLineOfConfigFile(
+                  path.resolve(projectPath),
+                  {},
+                  {
+                      fileExists: ts.sys.fileExists,
+                      getCurrentDirectory: ts.sys.getCurrentDirectory,
+                      onUnRecoverableConfigFileDiagnostic: (diagnostic: ts.Diagnostic): void => {
+                          diagnostics.push(toTstsDiagnostic(diagnostic));
+                      },
+                      readDirectory: ts.sys.readDirectory,
+                      readFile: ts.sys.readFile,
+                      useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+                  }
+              );
+
+    if (parsedCommandLine !== undefined) {
+        const program: ts.Program = ts.createProgram(
+            parsedCommandLine.fileNames,
+            parsedCommandLine.options
+        );
+        const sourceFiles: readonly ts.SourceFile[] = program
+            .getSourceFiles()
+            .filter((sourceFile: ts.SourceFile): boolean => !sourceFile.isDeclarationFile);
+        const declarationIndex: DeclarationIndex = buildDeclarationIndex(sourceFiles);
+        const publicUnionAnalysis: PublicUnionAnalysis = analyzePublicUnions({
+            declarationIndex,
+            sourceFiles,
+        });
+        diagnostics.push(...publicUnionAnalysis.diagnostics);
+
+        for (const sourceFile of sourceFiles) {
+            diagnostics.push(
+                ...checkSourceFilePublicUnionDispatch({
+                    checker: program.getTypeChecker(),
+                    publicUnionDescriptors: publicUnionAnalysis.publicUnionDescriptors,
+                    sourceFile,
+                })
+            );
+        }
+
+        checkedFileCount += sourceFiles.length;
+    }
+
+    if (input.configPath !== undefined) {
+        const unusedCodeAnalysisResult: TstsCheckResult = await checkProjectForUnusedCode({
+            configPath: input.configPath,
+        });
+
+        diagnostics.push(...unusedCodeAnalysisResult.diagnostics);
+
+        return {
+            checkedFileCount: checkedFileCount + unusedCodeAnalysisResult.checkedFileCount,
+            diagnostics,
+        };
+    }
+
     return {
-      checkedFileCount: 0,
-      diagnostics,
+        checkedFileCount,
+        diagnostics,
     };
-  }
-
-  const program: ts.Program = ts.createProgram(
-    parsedCommandLine.fileNames,
-    parsedCommandLine.options,
-  );
-  const sourceFiles: readonly ts.SourceFile[] = program
-    .getSourceFiles()
-    .filter((sourceFile: ts.SourceFile): boolean => !sourceFile.isDeclarationFile);
-  const declarationIndex: DeclarationIndex = buildDeclarationIndex(sourceFiles);
-  const publicUnionAnalysis: PublicUnionAnalysis = analyzePublicUnions({
-    declarationIndex,
-    sourceFiles,
-  });
-  diagnostics.push(...publicUnionAnalysis.diagnostics);
-
-  for (const sourceFile of sourceFiles) {
-    diagnostics.push(
-      ...checkSourceFilePublicUnionDispatch({
-        checker: program.getTypeChecker(),
-        publicUnionDescriptors: publicUnionAnalysis.publicUnionDescriptors,
-        sourceFile,
-      }),
-    );
-  }
-
-  return {
-    checkedFileCount: sourceFiles.length,
-    diagnostics,
-  };
 }
 
 export function formatTextReport(result: TstsCheckResult): string {
-  if (result.diagnostics.length === 0) {
-    return `TSTS checked ${result.checkedFileCount} files: no violations found.`;
-  }
+    if (result.diagnostics.length === 0) {
+        return `TSTS checked ${result.checkedFileCount} files: no violations found.`;
+    }
 
-  const lines: string[] = result.diagnostics.map(
-    (diagnostic: TstsDiagnostic): string => {
-      const location: string = formatDiagnosticLocation(diagnostic);
+    const lines: string[] = result.diagnostics.map((diagnostic: TstsDiagnostic): string => {
+        const location: string = formatDiagnosticLocation(diagnostic);
 
-      return `${location}${diagnostic.severity} ${diagnostic.ruleId}: ${
-        diagnostic.message
-      }`;
-    },
-  );
+        return `${location}${diagnostic.severity} ${diagnostic.ruleId}: ${diagnostic.message}`;
+    });
 
-  return lines.join('\n');
+    return lines.join('\n');
 }
 
 function formatDiagnosticLocation(diagnostic: TstsDiagnostic): string {
-  if (diagnostic.filePath === undefined) {
-    return '';
-  }
+    if (diagnostic.filePath === undefined) {
+        return '';
+    }
 
-  if (diagnostic.line === undefined) {
-    return `${diagnostic.filePath}: `;
-  }
+    if (diagnostic.line === undefined) {
+        return `${diagnostic.filePath}: `;
+    }
 
-  if (diagnostic.column === undefined) {
-    return `${diagnostic.filePath}:${diagnostic.line}: `;
-  }
+    if (diagnostic.column === undefined) {
+        return `${diagnostic.filePath}:${diagnostic.line}: `;
+    }
 
-  return `${diagnostic.filePath}:${diagnostic.line}:${diagnostic.column}: `;
+    return `${diagnostic.filePath}:${diagnostic.line}:${diagnostic.column}: `;
 }
 
-function buildDeclarationIndex(
-  sourceFiles: readonly ts.SourceFile[],
-): DeclarationIndex {
-  const interfaces: Map<string, ts.InterfaceDeclaration> = new Map();
-  const typeAliases: Map<string, ts.TypeAliasDeclaration> = new Map();
+async function checkProjectForUnusedCode(input: {
+    readonly configPath: string;
+}): Promise<TstsCheckResult> {
+    const resolvedConfigPath: string = path.resolve(input.configPath);
+    const diagnostics: TstsDiagnostic[] = [];
 
-  for (const sourceFile of sourceFiles) {
-    for (const statement of sourceFile.statements) {
-      if (ts.isInterfaceDeclaration(statement)) {
-        interfaces.set(statement.name.text, statement);
-      }
+    try {
+        const config: TstsConfig = await loadTstsConfig(resolvedConfigPath);
+        const unusedCodeSeverity: TstsDiagnosticSeverity = config.unusedCode?.severity ?? 'error';
+        const noAliasingSeverity: TstsDiagnosticSeverity = config.noAliasing?.severity ?? 'error';
+        const configDirectory: string = path.dirname(resolvedConfigPath);
+        const graph: UnusedCodeGraph = await buildUnusedCodeGraph({
+            config,
+            configDirectory,
+            diagnostics,
+        });
+        const reachability: ReachabilityState = computeReachability({
+            diagnostics,
+            graph,
+        });
 
-      if (ts.isTypeAliasDeclaration(statement)) {
-        typeAliases.set(statement.name.text, statement);
-      }
+        if (config.noAliasing?.enabled === true) {
+            diagnostics.push(
+                ...checkNoAliasing({
+                    graph,
+                    severity: noAliasingSeverity,
+                })
+            );
+        }
+
+        for (const declaration of graph.declarationById.values()) {
+            const startPosition: number = declaration.declaration.getStart();
+            const location: ts.LineAndCharacter = declaration.declaration
+                .getSourceFile()
+                .getLineAndCharacterOfPosition(startPosition);
+
+            if (
+                declaration.kind.type &&
+                !reachability.reachableTypeDeclarations.has(declaration.declarationId)
+            ) {
+                diagnostics.push({
+                    column: location.character + 1,
+                    filePath: declaration.filePath,
+                    line: location.line + 1,
+                    message: `Unused type declaration "${declaration.declarationName}" is not reachable from configured entrypoints.`,
+                    ruleId: 'unused-type',
+                    severity: unusedCodeSeverity,
+                });
+            }
+
+            if (
+                declaration.kind.value &&
+                !reachability.reachableValueDeclarations.has(declaration.declarationId)
+            ) {
+                diagnostics.push({
+                    column: location.character + 1,
+                    filePath: declaration.filePath,
+                    line: location.line + 1,
+                    message: `Unused value declaration "${declaration.declarationName}" is not reachable from configured entrypoints.`,
+                    ruleId: 'unused-value',
+                    severity: unusedCodeSeverity,
+                });
+            }
+        }
+
+        return {
+            checkedFileCount: graph.sourceFiles.length,
+            diagnostics,
+        };
+    } catch (error: unknown) {
+        return {
+            checkedFileCount: 0,
+            diagnostics: [
+                ...diagnostics,
+                {
+                    message:
+                        error instanceof Error
+                            ? error.message
+                            : 'Unable to load or parse the tsts config.',
+                    ruleId: 'tsts-config',
+                    severity: 'error',
+                },
+            ],
+        };
     }
-  }
+}
 
-  return { interfaces, typeAliases };
+interface LoadedWorkspace {
+    readonly checker: ts.TypeChecker;
+    readonly config: TstsWorkspaceConfig;
+    readonly exportedTypeDeclarationIds: Set<string>;
+    readonly exportedTypeDeclarationIdsByName: Map<string, Set<string>>;
+    readonly exportedValueDeclarationIds: Set<string>;
+    readonly exportedValueDeclarationIdsByName: Map<string, Set<string>>;
+    readonly rootPath: string;
+    readonly sourceFiles: readonly ts.SourceFile[];
+}
+
+interface DeclCandidate {
+    readonly declaration: ts.NamedDeclaration;
+    readonly declarationId: string;
+    readonly declarationName: string;
+    readonly filePath: string;
+    readonly kind: DeclUsageKind;
+}
+
+interface DeclUsageKind {
+    readonly type: boolean;
+    readonly value: boolean;
+}
+
+interface DeclUsageEdges {
+    readonly referencesByType: Set<string>;
+    readonly referencesByValue: Set<string>;
+}
+
+interface FileUsageEdges {
+    readonly referencesByType: Set<string>;
+    readonly referencesByValue: Set<string>;
+}
+
+interface ImportedSymbolTargets {
+    readonly referencesByType: Set<string>;
+    readonly referencesByValue: Set<string>;
+}
+
+interface UnusedCodeGraph {
+    readonly declarationById: Map<string, DeclCandidate>;
+    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationEdges: Map<string, DeclUsageEdges>;
+    readonly fileEdges: Map<string, FileUsageEdges>;
+    readonly fileToDeclarationIds: Map<string, string[]>;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly sourceFilePathSet: Set<string>;
+    readonly sourceFiles: readonly ts.SourceFile[];
+    readonly workspaces: readonly LoadedWorkspace[];
+    readonly workspaceByPackageName: Map<string, LoadedWorkspace>;
+}
+
+interface ReachabilityState {
+    readonly reachableTypeDeclarations: Set<string>;
+    readonly reachableValueDeclarations: Set<string>;
+}
+
+async function buildUnusedCodeGraph(input: {
+    readonly config: TstsConfig;
+    readonly configDirectory: string;
+    readonly diagnostics: TstsDiagnostic[];
+}): Promise<UnusedCodeGraph> {
+    const declarationById: Map<string, DeclCandidate> = new Map();
+    const declarationBySymbol: Map<ts.Symbol, string> = new Map();
+    const declarationEdges: Map<string, DeclUsageEdges> = new Map();
+    const fileEdges: Map<string, FileUsageEdges> = new Map();
+    const fileToDeclarationIds: Map<string, string[]> = new Map();
+    const importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets> = new Map();
+    const sourceFilePathSet: Set<string> = new Set();
+    const sourceFiles: ts.SourceFile[] = [];
+    const workspaces: LoadedWorkspace[] = [];
+    const workspaceByPackageName: Map<string, LoadedWorkspace> = new Map();
+
+    for (const workspaceConfig of input.config.workspaces) {
+        const projectPath: string = path.resolve(
+            input.configDirectory,
+            workspaceConfig.projectPath
+        );
+        const parsedCommandLine: ts.ParsedCommandLine | undefined =
+            ts.getParsedCommandLineOfConfigFile(
+                projectPath,
+                {},
+                {
+                    fileExists: ts.sys.fileExists,
+                    getCurrentDirectory: ts.sys.getCurrentDirectory,
+                    onUnRecoverableConfigFileDiagnostic: (diagnostic: ts.Diagnostic): void => {
+                        input.diagnostics.push(toTstsDiagnostic(diagnostic));
+                    },
+                    readDirectory: ts.sys.readDirectory,
+                    readFile: ts.sys.readFile,
+                    useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames,
+                }
+            );
+
+        if (parsedCommandLine === undefined) {
+            throw new Error(`Cannot load TypeScript config at ${projectPath}.`);
+        }
+
+        const program: ts.Program = ts.createProgram(
+            parsedCommandLine.fileNames,
+            parsedCommandLine.options
+        );
+        const checker: ts.TypeChecker = program.getTypeChecker();
+        const workspaceSourceFiles: ts.SourceFile[] = program
+            .getSourceFiles()
+            .filter((sourceFile: ts.SourceFile): boolean => !sourceFile.isDeclarationFile);
+        const workspace: LoadedWorkspace = {
+            checker,
+            config: workspaceConfig,
+            exportedTypeDeclarationIds: new Set(),
+            exportedTypeDeclarationIdsByName: new Map(),
+            exportedValueDeclarationIds: new Set(),
+            exportedValueDeclarationIdsByName: new Map(),
+            rootPath: path.dirname(projectPath),
+            sourceFiles: workspaceSourceFiles,
+        };
+
+        if (workspaceConfig.packageName !== undefined) {
+            workspaceByPackageName.set(workspaceConfig.packageName, workspace);
+        }
+
+        for (const sourceFile of workspaceSourceFiles) {
+            if (!sourceFilePathSet.has(sourceFile.fileName)) {
+                sourceFiles.push(sourceFile);
+                sourceFilePathSet.add(sourceFile.fileName);
+            }
+
+            const declarationIds: string[] = collectTopLevelDeclarationsFromSourceFile({
+                checker,
+                declarationById,
+                declarationBySymbol,
+                filePath: sourceFile.fileName,
+                sourceFile,
+            });
+            fileToDeclarationIds.set(sourceFile.fileName, declarationIds);
+        }
+
+        workspaces.push(workspace);
+    }
+
+    for (const workspace of workspaces) {
+        for (const sourceFile of workspace.sourceFiles) {
+            indexWorkspaceExports({
+                declarationById,
+                fileToDeclarationIds,
+                sourceFile,
+                workspace,
+            });
+        }
+    }
+
+    for (const workspace of workspaces) {
+        for (const sourceFile of workspace.sourceFiles) {
+            processImportDeclarations({
+                checker: workspace.checker,
+                importTargetsBySymbol,
+                sourceFile,
+                workspaceByPackageName,
+            });
+            collectSourceFileEntryReferences({
+                checker: workspace.checker,
+                declarationBySymbol,
+                fileEdges,
+                importTargetsBySymbol,
+                sourceFile,
+            });
+
+            for (const declarationId of fileToDeclarationIds.get(sourceFile.fileName) ?? []) {
+                const declaration: DeclCandidate | undefined = declarationById.get(declarationId);
+
+                if (declaration === undefined) {
+                    continue;
+                }
+
+                collectReferenceUsage({
+                    checker: workspace.checker,
+                    declarationBySymbol,
+                    importTargetsBySymbol,
+                    sourceDeclId: declarationId,
+                    sourceNodes: declaration.declaration,
+                    targetDeclarationEdges: declarationEdges,
+                    usageKind: declaration.kind.value ? 'value' : 'type',
+                });
+            }
+        }
+    }
+
+    return {
+        declarationById,
+        declarationBySymbol,
+        declarationEdges,
+        fileEdges,
+        fileToDeclarationIds,
+        importTargetsBySymbol,
+        sourceFilePathSet,
+        sourceFiles,
+        workspaces,
+        workspaceByPackageName,
+    };
+}
+
+function computeReachability(input: {
+    readonly diagnostics: TstsDiagnostic[];
+    readonly graph: UnusedCodeGraph;
+}): ReachabilityState {
+    const reachableTypeDeclarations: Set<string> = new Set();
+    const reachableValueDeclarations: Set<string> = new Set();
+    const typeDeclarationQueue: string[] = [];
+    const valueDeclarationQueue: string[] = [];
+
+    const queueTypeDeclaration = (declarationId: string): void => {
+        if (reachableTypeDeclarations.has(declarationId)) {
+            return;
+        }
+
+        reachableTypeDeclarations.add(declarationId);
+        typeDeclarationQueue.push(declarationId);
+    };
+
+    const queueValueDeclaration = (declarationId: string): void => {
+        if (reachableValueDeclarations.has(declarationId)) {
+            return;
+        }
+
+        reachableValueDeclarations.add(declarationId);
+        valueDeclarationQueue.push(declarationId);
+
+        const declaration: DeclCandidate | undefined =
+            input.graph.declarationById.get(declarationId);
+
+        if (declaration?.kind.type) {
+            queueTypeDeclaration(declarationId);
+        }
+    };
+
+    for (const workspace of input.graph.workspaces) {
+        for (const entrypoint of workspace.config.entrypoints ?? []) {
+            const entrypointPath: string = path.resolve(workspace.rootPath, entrypoint);
+
+            if (!input.graph.sourceFilePathSet.has(entrypointPath)) {
+                input.diagnostics.push({
+                    filePath: entrypointPath,
+                    message: `Entrypoint file does not resolve in workspace config: ${entrypoint}`,
+                    ruleId: 'tsts-config',
+                    severity: 'error',
+                });
+                continue;
+            }
+
+            const fileEdges: FileUsageEdges | undefined = input.graph.fileEdges.get(entrypointPath);
+
+            if (fileEdges === undefined) {
+                continue;
+            }
+
+            for (const declarationId of fileEdges.referencesByType) {
+                queueTypeDeclaration(declarationId);
+            }
+
+            for (const declarationId of fileEdges.referencesByValue) {
+                queueValueDeclaration(declarationId);
+            }
+        }
+    }
+
+    while (typeDeclarationQueue.length > 0 || valueDeclarationQueue.length > 0) {
+        const valueDeclarationId: string | undefined = valueDeclarationQueue.shift();
+
+        if (valueDeclarationId !== undefined) {
+            const edges: DeclUsageEdges | undefined =
+                input.graph.declarationEdges.get(valueDeclarationId);
+
+            if (edges !== undefined) {
+                for (const referencedId of edges.referencesByType) {
+                    queueTypeDeclaration(referencedId);
+                }
+
+                for (const referencedId of edges.referencesByValue) {
+                    queueValueDeclaration(referencedId);
+                }
+            }
+        }
+
+        const typeDeclarationId: string | undefined = typeDeclarationQueue.shift();
+
+        if (typeDeclarationId !== undefined) {
+            const edges: DeclUsageEdges | undefined =
+                input.graph.declarationEdges.get(typeDeclarationId);
+
+            if (edges !== undefined) {
+                for (const referencedId of edges.referencesByType) {
+                    queueTypeDeclaration(referencedId);
+                }
+            }
+        }
+    }
+
+    return {
+        reachableTypeDeclarations,
+        reachableValueDeclarations,
+    };
+}
+
+function collectTopLevelDeclarationsFromSourceFile(input: {
+    readonly checker: ts.TypeChecker;
+    readonly declarationById: Map<string, DeclCandidate>;
+    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly filePath: string;
+    readonly sourceFile: ts.SourceFile;
+}): string[] {
+    const declarationIds: string[] = [];
+
+    for (const statement of input.sourceFile.statements) {
+        const declarationInputs: readonly TopLevelDeclarationInput[] =
+            getTopLevelDeclarationInputs(statement);
+
+        for (const declarationInput of declarationInputs) {
+            const declarationId: string | undefined = addTopLevelDeclaration({
+                checker: input.checker,
+                declaration: declarationInput.declaration,
+                declarationById: input.declarationById,
+                declarationBySymbol: input.declarationBySymbol,
+                declarationKind: declarationInput.declarationKind,
+                declarationName: declarationInput.declarationName,
+                declarationNameNode: declarationInput.declarationNameNode,
+                filePath: input.filePath,
+            });
+
+            if (declarationId !== undefined) {
+                declarationIds.push(declarationId);
+            }
+        }
+    }
+
+    return [...new Set(declarationIds)];
+}
+
+interface TopLevelDeclarationInput {
+    readonly declaration: ts.NamedDeclaration;
+    readonly declarationKind: DeclUsageKind;
+    readonly declarationName: string;
+    readonly declarationNameNode: ts.Identifier;
+}
+
+function getTopLevelDeclarationInputs(
+    statement: ts.Statement
+): readonly TopLevelDeclarationInput[] {
+    if (ts.isFunctionDeclaration(statement) && statement.name !== undefined) {
+        return [
+            {
+                declaration: statement,
+                declarationKind: { type: false, value: true },
+                declarationName: statement.name.text,
+                declarationNameNode: statement.name,
+            },
+        ];
+    }
+
+    if (ts.isClassDeclaration(statement) && statement.name !== undefined) {
+        return [
+            {
+                declaration: statement,
+                declarationKind: { type: true, value: true },
+                declarationName: statement.name.text,
+                declarationNameNode: statement.name,
+            },
+        ];
+    }
+
+    if (ts.isInterfaceDeclaration(statement)) {
+        return [
+            {
+                declaration: statement,
+                declarationKind: { type: true, value: false },
+                declarationName: statement.name.text,
+                declarationNameNode: statement.name,
+            },
+        ];
+    }
+
+    if (ts.isTypeAliasDeclaration(statement)) {
+        return [
+            {
+                declaration: statement,
+                declarationKind: { type: true, value: false },
+                declarationName: statement.name.text,
+                declarationNameNode: statement.name,
+            },
+        ];
+    }
+
+    if (ts.isEnumDeclaration(statement)) {
+        return [
+            {
+                declaration: statement,
+                declarationKind: { type: true, value: true },
+                declarationName: statement.name.text,
+                declarationNameNode: statement.name,
+            },
+        ];
+    }
+
+    if (ts.isVariableStatement(statement)) {
+        return statement.declarationList.declarations.flatMap(
+            (declaration: ts.VariableDeclaration): readonly TopLevelDeclarationInput[] => {
+                if (!ts.isIdentifier(declaration.name)) {
+                    return [];
+                }
+
+                return [
+                    {
+                        declaration,
+                        declarationKind: { type: false, value: true },
+                        declarationName: declaration.name.text,
+                        declarationNameNode: declaration.name,
+                    },
+                ];
+            }
+        );
+    }
+
+    return [];
+}
+
+function addTopLevelDeclaration(input: {
+    readonly checker: ts.TypeChecker;
+    readonly declaration: ts.NamedDeclaration;
+    readonly declarationById: Map<string, DeclCandidate>;
+    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationKind: DeclUsageKind;
+    readonly declarationName: string;
+    readonly declarationNameNode: ts.Identifier;
+    readonly filePath: string;
+}): string | undefined {
+    const symbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(
+        input.declarationNameNode
+    );
+
+    if (symbol === undefined) {
+        return undefined;
+    }
+
+    const declarationId: string = createDeclarationId(
+        input.declaration,
+        input.filePath,
+        input.declarationNameNode
+    );
+
+    if (!input.declarationById.has(declarationId)) {
+        input.declarationById.set(declarationId, {
+            declaration: input.declaration,
+            declarationId,
+            declarationName: input.declarationName,
+            filePath: input.filePath,
+            kind: input.declarationKind,
+        });
+    }
+
+    input.declarationBySymbol.set(symbol, declarationId);
+
+    return declarationId;
+}
+
+function createDeclarationId(declaration: ts.Node, filePath: string, name: ts.Identifier): string {
+    return `${filePath}#${name.text}#${declaration.getStart()}`;
+}
+
+function indexWorkspaceExports(input: {
+    readonly declarationById: Map<string, DeclCandidate>;
+    readonly fileToDeclarationIds: Map<string, string[]>;
+    readonly sourceFile: ts.SourceFile;
+    readonly workspace: LoadedWorkspace;
+}): void {
+    for (const declarationId of input.fileToDeclarationIds.get(input.sourceFile.fileName) ?? []) {
+        const declaration: DeclCandidate | undefined = input.declarationById.get(declarationId);
+
+        if (declaration !== undefined && isExportedDeclaration(declaration.declaration)) {
+            addWorkspaceExport({
+                declaration,
+                exportName: declaration.declarationName,
+                workspace: input.workspace,
+            });
+        }
+    }
+
+    for (const statement of input.sourceFile.statements) {
+        if (!ts.isExportDeclaration(statement)) {
+            continue;
+        }
+
+        const targetDeclarationIds: readonly string[] =
+            statement.moduleSpecifier !== undefined && ts.isStringLiteral(statement.moduleSpecifier)
+                ? resolveModuleDeclarationIds({
+                      checker: input.workspace.checker,
+                      fileToDeclarationIds: input.fileToDeclarationIds,
+                      moduleSpecifier: statement.moduleSpecifier,
+                  })
+                : (input.fileToDeclarationIds.get(input.sourceFile.fileName) ?? []);
+
+        if (statement.exportClause === undefined) {
+            for (const declarationId of targetDeclarationIds) {
+                const declaration: DeclCandidate | undefined =
+                    input.declarationById.get(declarationId);
+
+                if (declaration !== undefined) {
+                    addWorkspaceExport({
+                        declaration,
+                        exportName: declaration.declarationName,
+                        workspace: input.workspace,
+                    });
+                }
+            }
+
+            continue;
+        }
+
+        if (!ts.isNamedExports(statement.exportClause)) {
+            continue;
+        }
+
+        for (const exportSpecifier of statement.exportClause.elements) {
+            const sourceName: string =
+                exportSpecifier.propertyName?.text ?? exportSpecifier.name.text;
+            const exportName: string = exportSpecifier.name.text;
+
+            for (const declarationId of targetDeclarationIds) {
+                const declaration: DeclCandidate | undefined =
+                    input.declarationById.get(declarationId);
+
+                if (declaration?.declarationName === sourceName) {
+                    addWorkspaceExport({ declaration, exportName, workspace: input.workspace });
+                }
+            }
+        }
+    }
+}
+
+function addWorkspaceExport(input: {
+    readonly declaration: DeclCandidate;
+    readonly exportName: string;
+    readonly workspace: LoadedWorkspace;
+}): void {
+    if (input.declaration.kind.type) {
+        input.workspace.exportedTypeDeclarationIds.add(input.declaration.declarationId);
+        addNamedExport(
+            input.workspace.exportedTypeDeclarationIdsByName,
+            input.exportName,
+            input.declaration.declarationId
+        );
+    }
+
+    if (input.declaration.kind.value) {
+        input.workspace.exportedValueDeclarationIds.add(input.declaration.declarationId);
+        addNamedExport(
+            input.workspace.exportedValueDeclarationIdsByName,
+            input.exportName,
+            input.declaration.declarationId
+        );
+    }
+}
+
+function addNamedExport(
+    declarationsByName: Map<string, Set<string>>,
+    exportName: string,
+    declarationId: string
+): void {
+    const declarationIds: Set<string> = declarationsByName.get(exportName) ?? new Set();
+    declarationIds.add(declarationId);
+    declarationsByName.set(exportName, declarationIds);
+}
+
+function resolveModuleDeclarationIds(input: {
+    readonly checker: ts.TypeChecker;
+    readonly fileToDeclarationIds: Map<string, string[]>;
+    readonly moduleSpecifier: ts.StringLiteral;
+}): readonly string[] {
+    const moduleSymbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(
+        input.moduleSpecifier
+    );
+
+    if (moduleSymbol === undefined) {
+        return [];
+    }
+
+    const declarationIds: string[] = [];
+
+    for (const declaration of moduleSymbol.declarations ?? []) {
+        if (ts.isSourceFile(declaration)) {
+            declarationIds.push(...(input.fileToDeclarationIds.get(declaration.fileName) ?? []));
+        }
+    }
+
+    return declarationIds;
+}
+
+interface ReferenceUsageOptions {
+    readonly checker: ts.TypeChecker;
+    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly sourceDeclId?: string | undefined;
+    readonly sourceNodes: ts.Node | ts.NodeArray<ts.Node>;
+    readonly targetDeclarationEdges?: Map<string, DeclUsageEdges> | undefined;
+    readonly usageEdges?: FileUsageEdges | undefined;
+    readonly usageKind: UsageKind;
+}
+
+type UsageKind = 'type' | 'value';
+
+function collectSourceFileEntryReferences(input: {
+    readonly checker: ts.TypeChecker;
+    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly fileEdges: Map<string, FileUsageEdges>;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly sourceFile: ts.SourceFile;
+}): void {
+    const fileEdges: FileUsageEdges = getFileUsageEdges(input.fileEdges, input.sourceFile.fileName);
+
+    for (const statement of input.sourceFile.statements) {
+        if (isTopLevelDeclarationStatement(statement) || ts.isImportDeclaration(statement)) {
+            continue;
+        }
+
+        collectReferenceUsage({
+            checker: input.checker,
+            declarationBySymbol: input.declarationBySymbol,
+            importTargetsBySymbol: input.importTargetsBySymbol,
+            sourceNodes: statement,
+            usageEdges: fileEdges,
+            usageKind: 'value',
+        });
+    }
+}
+
+function collectReferenceUsage(input: ReferenceUsageOptions): void {
+    const targetEdges: DeclUsageEdges | undefined =
+        input.targetDeclarationEdges !== undefined && input.sourceDeclId !== undefined
+            ? getDeclarationEdges(input.targetDeclarationEdges, input.sourceDeclId)
+            : undefined;
+    const nodes: readonly ts.Node[] = Array.isArray(input.sourceNodes)
+        ? (input.sourceNodes as readonly ts.Node[])
+        : [input.sourceNodes as ts.Node];
+
+    for (const node of nodes) {
+        visitReferenceNode({
+            checker: input.checker,
+            declarationBySymbol: input.declarationBySymbol,
+            importTargetsBySymbol: input.importTargetsBySymbol,
+            node,
+            sourceDeclId: input.sourceDeclId,
+            targetEdges,
+            usageEdges: input.usageEdges,
+            usageKind: input.usageKind,
+        });
+    }
+}
+
+function visitReferenceNode(input: {
+    readonly checker: ts.TypeChecker;
+    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly node: ts.Node;
+    readonly sourceDeclId?: string | undefined;
+    readonly targetEdges?: DeclUsageEdges | undefined;
+    readonly usageEdges?: FileUsageEdges | undefined;
+    readonly usageKind: UsageKind;
+}): void {
+    if (ts.isIdentifier(input.node) && !isDeclarationName(input.node)) {
+        const referenceKind: UsageKind = isTypeContext(input.node) ? 'type' : input.usageKind;
+        const symbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(input.node);
+
+        if (symbol !== undefined) {
+            addSymbolReference({
+                checker: input.checker,
+                declarationBySymbol: input.declarationBySymbol,
+                importTargetsBySymbol: input.importTargetsBySymbol,
+                referenceKind,
+                sourceDeclId: input.sourceDeclId,
+                symbol,
+                targetEdges: input.targetEdges,
+                usageEdges: input.usageEdges,
+            });
+        }
+    }
+
+    ts.forEachChild(input.node, (child: ts.Node): void => {
+        visitReferenceNode({
+            ...input,
+            node: child,
+        });
+    });
+}
+
+function addSymbolReference(input: {
+    readonly checker: ts.TypeChecker;
+    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly referenceKind: UsageKind;
+    readonly sourceDeclId?: string | undefined;
+    readonly symbol: ts.Symbol;
+    readonly targetEdges?: DeclUsageEdges | undefined;
+    readonly usageEdges?: FileUsageEdges | undefined;
+}): void {
+    const symbolToUse: ts.Symbol =
+        (input.symbol.flags & ts.SymbolFlags.Alias) === ts.SymbolFlags.Alias
+            ? input.checker.getAliasedSymbol(input.symbol)
+            : input.symbol;
+    const declarationId: string | undefined =
+        input.declarationBySymbol.get(symbolToUse) ?? input.declarationBySymbol.get(input.symbol);
+
+    if (declarationId !== undefined && declarationId !== input.sourceDeclId) {
+        addDeclarationReference({
+            declarationId,
+            referenceKind: input.referenceKind,
+            targetEdges: input.targetEdges,
+            usageEdges: input.usageEdges,
+        });
+        return;
+    }
+
+    const importTargets: ImportedSymbolTargets | undefined = input.importTargetsBySymbol.get(
+        input.symbol
+    );
+
+    if (importTargets === undefined) {
+        return;
+    }
+
+    const targetIds: ReadonlySet<string> =
+        input.referenceKind === 'type'
+            ? importTargets.referencesByType
+            : importTargets.referencesByValue;
+
+    for (const targetId of targetIds) {
+        if (targetId !== input.sourceDeclId) {
+            addDeclarationReference({
+                declarationId: targetId,
+                referenceKind: input.referenceKind,
+                targetEdges: input.targetEdges,
+                usageEdges: input.usageEdges,
+            });
+        }
+    }
+}
+
+function addDeclarationReference(input: {
+    readonly declarationId: string;
+    readonly referenceKind: UsageKind;
+    readonly targetEdges?: DeclUsageEdges | undefined;
+    readonly usageEdges?: FileUsageEdges | undefined;
+}): void {
+    if (input.referenceKind === 'type') {
+        input.targetEdges?.referencesByType.add(input.declarationId);
+        input.usageEdges?.referencesByType.add(input.declarationId);
+        return;
+    }
+
+    input.targetEdges?.referencesByValue.add(input.declarationId);
+    input.usageEdges?.referencesByValue.add(input.declarationId);
+}
+
+function getDeclarationEdges(
+    declEdges: Map<string, DeclUsageEdges>,
+    declarationId: string
+): DeclUsageEdges {
+    const existing: DeclUsageEdges | undefined = declEdges.get(declarationId);
+
+    if (existing !== undefined) {
+        return existing;
+    }
+
+    const usageEdges: DeclUsageEdges = {
+        referencesByType: new Set(),
+        referencesByValue: new Set(),
+    };
+    declEdges.set(declarationId, usageEdges);
+
+    return usageEdges;
+}
+
+function getFileUsageEdges(
+    fileEdges: Map<string, FileUsageEdges>,
+    filePath: string
+): FileUsageEdges {
+    const existing: FileUsageEdges | undefined = fileEdges.get(filePath);
+
+    if (existing !== undefined) {
+        return existing;
+    }
+
+    const usageEdges: FileUsageEdges = {
+        referencesByType: new Set(),
+        referencesByValue: new Set(),
+    };
+    fileEdges.set(filePath, usageEdges);
+
+    return usageEdges;
+}
+
+function processImportDeclarations(input: {
+    readonly checker: ts.TypeChecker;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly sourceFile: ts.SourceFile;
+    readonly workspaceByPackageName: Map<string, LoadedWorkspace>;
+}): void {
+    for (const statement of input.sourceFile.statements) {
+        if (!ts.isImportDeclaration(statement)) {
+            continue;
+        }
+
+        const moduleSpecifier: ts.Expression = statement.moduleSpecifier;
+        if (!ts.isStringLiteral(moduleSpecifier)) {
+            continue;
+        }
+
+        const workspace: LoadedWorkspace | undefined = resolveWorkspaceImport({
+            moduleName: moduleSpecifier.text,
+            workspaceByPackageName: input.workspaceByPackageName,
+        });
+
+        if (workspace === undefined || statement.importClause === undefined) {
+            continue;
+        }
+
+        const importClause: ts.ImportClause = statement.importClause;
+        if (importClause.name !== undefined && !importClause.isTypeOnly) {
+            const symbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(
+                importClause.name
+            );
+
+            if (symbol !== undefined) {
+                setImportedSymbolTargets({
+                    importTargetsBySymbol: input.importTargetsBySymbol,
+                    symbol,
+                    referencesByType: new Set(),
+                    referencesByValue: workspace.exportedValueDeclarationIds,
+                });
+            }
+        }
+
+        if (importClause.namedBindings === undefined) {
+            continue;
+        }
+
+        if (ts.isNamespaceImport(importClause.namedBindings)) {
+            const symbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(
+                importClause.namedBindings.name
+            );
+
+            if (symbol !== undefined) {
+                setImportedSymbolTargets({
+                    importTargetsBySymbol: input.importTargetsBySymbol,
+                    symbol,
+                    referencesByType: workspace.exportedTypeDeclarationIds,
+                    referencesByValue: importClause.isTypeOnly
+                        ? new Set()
+                        : workspace.exportedValueDeclarationIds,
+                });
+            }
+
+            continue;
+        }
+
+        for (const specifier of importClause.namedBindings.elements) {
+            const importedName: string = specifier.propertyName?.text ?? specifier.name.text;
+            const symbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(specifier.name);
+
+            if (symbol === undefined) {
+                continue;
+            }
+
+            const importedAsType: boolean = importClause.isTypeOnly || specifier.isTypeOnly;
+            setImportedSymbolTargets({
+                importTargetsBySymbol: input.importTargetsBySymbol,
+                symbol,
+                referencesByType: getNamedExportIds({
+                    exportedIdsByName: workspace.exportedTypeDeclarationIdsByName,
+                    name: importedName,
+                }),
+                referencesByValue: importedAsType
+                    ? new Set()
+                    : getNamedExportIds({
+                          exportedIdsByName: workspace.exportedValueDeclarationIdsByName,
+                          name: importedName,
+                      }),
+            });
+        }
+    }
+}
+
+function resolveWorkspaceImport(input: {
+    readonly moduleName: string;
+    readonly workspaceByPackageName: Map<string, LoadedWorkspace>;
+}): LoadedWorkspace | undefined {
+    const exactWorkspace: LoadedWorkspace | undefined = input.workspaceByPackageName.get(
+        input.moduleName
+    );
+
+    if (exactWorkspace !== undefined) {
+        return exactWorkspace;
+    }
+
+    for (const [packageName, workspace] of input.workspaceByPackageName) {
+        if (input.moduleName.startsWith(`${packageName}/`)) {
+            return workspace;
+        }
+    }
+
+    return undefined;
+}
+
+function setImportedSymbolTargets(input: {
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly referencesByType: ReadonlySet<string>;
+    readonly referencesByValue: ReadonlySet<string>;
+    readonly symbol: ts.Symbol;
+}): void {
+    input.importTargetsBySymbol.set(input.symbol, {
+        referencesByType: new Set(input.referencesByType),
+        referencesByValue: new Set(input.referencesByValue),
+    });
+}
+
+function getNamedExportIds(input: {
+    readonly exportedIdsByName: ReadonlyMap<string, Set<string>>;
+    readonly name: string;
+}): Set<string> {
+    return new Set(input.exportedIdsByName.get(input.name) ?? []);
+}
+
+function checkNoAliasing(input: {
+    readonly graph: UnusedCodeGraph;
+    readonly severity: TstsDiagnosticSeverity;
+}): TstsDiagnostic[] {
+    const diagnostics: TstsDiagnostic[] = [];
+
+    for (const sourceFile of input.graph.sourceFiles) {
+        for (const statement of sourceFile.statements) {
+            if (ts.isImportDeclaration(statement)) {
+                diagnostics.push(
+                    ...checkImportDeclarationAliases({
+                        severity: input.severity,
+                        sourceFile,
+                        statement,
+                    })
+                );
+                continue;
+            }
+
+            if (ts.isExportDeclaration(statement)) {
+                diagnostics.push(
+                    ...checkExportDeclarationAliases({
+                        severity: input.severity,
+                        sourceFile,
+                        statement,
+                    })
+                );
+            }
+        }
+    }
+
+    return diagnostics;
+}
+
+function checkImportDeclarationAliases(input: {
+    readonly severity: TstsDiagnosticSeverity;
+    readonly sourceFile: ts.SourceFile;
+    readonly statement: ts.ImportDeclaration;
+}): TstsDiagnostic[] {
+    const namedBindings: ts.NamedImportBindings | undefined =
+        input.statement.importClause?.namedBindings;
+
+    if (namedBindings === undefined || !ts.isNamedImports(namedBindings)) {
+        return [];
+    }
+
+    return namedBindings.elements.flatMap((specifier: ts.ImportSpecifier): TstsDiagnostic[] =>
+        createNoAliasingDiagnostic({
+            aliasKind: 'Import',
+            severity: input.severity,
+            sourceFile: input.sourceFile,
+            specifier,
+        })
+    );
+}
+
+function checkExportDeclarationAliases(input: {
+    readonly severity: TstsDiagnosticSeverity;
+    readonly sourceFile: ts.SourceFile;
+    readonly statement: ts.ExportDeclaration;
+}): TstsDiagnostic[] {
+    const exportClause: ts.NamedExportBindings | undefined = input.statement.exportClause;
+
+    if (exportClause === undefined || !ts.isNamedExports(exportClause)) {
+        return [];
+    }
+
+    return exportClause.elements.flatMap((specifier: ts.ExportSpecifier): TstsDiagnostic[] =>
+        createNoAliasingDiagnostic({
+            aliasKind: 'Export',
+            severity: input.severity,
+            sourceFile: input.sourceFile,
+            specifier,
+        })
+    );
+}
+
+function createNoAliasingDiagnostic(input: {
+    readonly aliasKind: 'Export' | 'Import';
+    readonly severity: TstsDiagnosticSeverity;
+    readonly sourceFile: ts.SourceFile;
+    readonly specifier: ts.ExportSpecifier | ts.ImportSpecifier;
+}): TstsDiagnostic[] {
+    const originalName: ts.ModuleExportName | undefined = input.specifier.propertyName;
+
+    if (
+        originalName === undefined ||
+        !ts.isIdentifier(originalName) ||
+        originalName.text === input.specifier.name.text
+    ) {
+        return [];
+    }
+
+    const location: ts.LineAndCharacter = input.sourceFile.getLineAndCharacterOfPosition(
+        input.specifier.getStart(input.sourceFile)
+    );
+
+    return [
+        {
+            column: location.character + 1,
+            filePath: input.sourceFile.fileName,
+            line: location.line + 1,
+            message: `${input.aliasKind} alias "${originalName.text} as ${input.specifier.name.text}" renames a symbol without a rule-approved reason. Use "${originalName.text}" directly instead.`,
+            ruleId: 'no-aliasing',
+            severity: input.severity,
+        },
+    ];
+}
+
+function isTopLevelDeclarationStatement(statement: ts.Statement): boolean {
+    return (
+        ts.isFunctionDeclaration(statement) ||
+        ts.isClassDeclaration(statement) ||
+        ts.isInterfaceDeclaration(statement) ||
+        ts.isTypeAliasDeclaration(statement) ||
+        ts.isEnumDeclaration(statement) ||
+        ts.isVariableStatement(statement)
+    );
+}
+
+function isTypeContext(node: ts.Node): boolean {
+    let current: ts.Node | undefined = node;
+
+    while (current !== undefined) {
+        if (ts.isTypeNode(current)) {
+            return true;
+        }
+
+        if (ts.isExpression(current)) {
+            return false;
+        }
+
+        current = current.parent;
+    }
+
+    return false;
+}
+
+function isDeclarationName(node: ts.Identifier): boolean {
+    const parent: ts.Node | undefined = node.parent;
+    return (
+        parent !== undefined &&
+        ((ts.isFunctionDeclaration(parent) && parent.name === node) ||
+            (ts.isClassDeclaration(parent) && parent.name === node) ||
+            (ts.isInterfaceDeclaration(parent) && parent.name === node) ||
+            (ts.isTypeAliasDeclaration(parent) && parent.name === node) ||
+            (ts.isEnumDeclaration(parent) && parent.name === node) ||
+            (ts.isVariableDeclaration(parent) && parent.name === node) ||
+            (ts.isParameter(parent) && parent.name === node) ||
+            (ts.isPropertyDeclaration(parent) && parent.name === node) ||
+            (ts.isPropertySignature(parent) && parent.name === node) ||
+            (ts.isImportSpecifier(parent) && parent.name === node) ||
+            (ts.isImportSpecifier(parent) && parent.propertyName === node) ||
+            (ts.isImportClause(parent) && parent.name === node) ||
+            (ts.isNamespaceImport(parent) && parent.name === node) ||
+            (ts.isImportEqualsDeclaration(parent) && parent.name === node) ||
+            (ts.isExportSpecifier(parent) && parent.name === node))
+    );
+}
+
+async function loadTstsConfig(configPath: string): Promise<TstsConfig> {
+    const absoluteConfigPath: string = path.resolve(configPath);
+    const rawText: string = await readFile(absoluteConfigPath, 'utf8');
+    const data: unknown = JSON.parse(rawText);
+
+    if (!isTstsConfig(data)) {
+        throw new Error(
+            `Invalid tsts config format at ${absoluteConfigPath}. Expected { "workspaces": [{ "projectPath": string, "entrypoints"?: string[] }] }`
+        );
+    }
+
+    return data;
+}
+
+function isTstsConfig(value: unknown): value is TstsConfig {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+
+    const noAliasing: unknown = (value as { noAliasing?: unknown }).noAliasing;
+    if (noAliasing !== undefined && !isNoAliasingConfig(noAliasing)) {
+        return false;
+    }
+
+    const workspaces: unknown = (value as { workspaces?: unknown }).workspaces;
+    if (!Array.isArray(workspaces)) {
+        return false;
+    }
+
+    const unusedCode: unknown = (value as { unusedCode?: unknown }).unusedCode;
+    if (unusedCode !== undefined && !isUnusedCodeConfig(unusedCode)) {
+        return false;
+    }
+
+    return workspaces.every((entry: unknown): boolean => isWorkspaceConfig(entry));
+}
+
+function isNoAliasingConfig(value: unknown): value is TstsNoAliasingConfig {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+
+    const candidate: {
+        enabled?: unknown;
+        severity?: unknown;
+    } = value as {
+        enabled?: unknown;
+        severity?: unknown;
+    };
+
+    if (candidate.enabled !== undefined && typeof candidate.enabled !== 'boolean') {
+        return false;
+    }
+
+    return (
+        candidate.severity === undefined ||
+        candidate.severity === 'error' ||
+        candidate.severity === 'warning'
+    );
+}
+
+function isUnusedCodeConfig(value: unknown): value is TstsUnusedCodeConfig {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+
+    const severity: unknown = (value as { severity?: unknown }).severity;
+
+    return severity === undefined || severity === 'error' || severity === 'warning';
+}
+
+function isWorkspaceConfig(value: unknown): value is TstsWorkspaceConfig {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+
+    const candidate: {
+        entrypoints?: unknown;
+        packageName?: unknown;
+        projectPath?: unknown;
+    } = value as {
+        entrypoints?: unknown;
+        packageName?: unknown;
+        projectPath?: unknown;
+    };
+
+    if (typeof candidate.projectPath !== 'string') {
+        return false;
+    }
+
+    if (candidate.packageName !== undefined && typeof candidate.packageName !== 'string') {
+        return false;
+    }
+
+    if (candidate.entrypoints === undefined) {
+        return true;
+    }
+
+    if (!Array.isArray(candidate.entrypoints)) {
+        return false;
+    }
+
+    return candidate.entrypoints.every(
+        (entrypoint: unknown): boolean => typeof entrypoint === 'string'
+    );
+}
+
+function buildDeclarationIndex(sourceFiles: readonly ts.SourceFile[]): DeclarationIndex {
+    const interfaces: Map<string, ts.InterfaceDeclaration> = new Map();
+    const typeAliases: Map<string, ts.TypeAliasDeclaration> = new Map();
+
+    for (const sourceFile of sourceFiles) {
+        for (const statement of sourceFile.statements) {
+            if (ts.isInterfaceDeclaration(statement)) {
+                interfaces.set(statement.name.text, statement);
+            }
+
+            if (ts.isTypeAliasDeclaration(statement)) {
+                typeAliases.set(statement.name.text, statement);
+            }
+        }
+    }
+
+    return { interfaces, typeAliases };
 }
 
 interface PublicUnionAnalysis {
-  readonly diagnostics: readonly TstsDiagnostic[];
-  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+    readonly diagnostics: readonly TstsDiagnostic[];
+    readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
 }
 
 function analyzePublicUnions(input: {
-  readonly declarationIndex: DeclarationIndex;
-  readonly sourceFiles: readonly ts.SourceFile[];
+    readonly declarationIndex: DeclarationIndex;
+    readonly sourceFiles: readonly ts.SourceFile[];
 }): PublicUnionAnalysis {
-  const diagnostics: TstsDiagnostic[] = [];
-  const publicUnionDescriptors: Map<string, PublicUnionDescriptor> = new Map();
+    const diagnostics: TstsDiagnostic[] = [];
+    const publicUnionDescriptors: Map<string, PublicUnionDescriptor> = new Map();
 
-  for (const sourceFile of input.sourceFiles) {
-    for (const statement of sourceFile.statements) {
-      if (
-        ts.isTypeAliasDeclaration(statement) &&
-        isExportedDeclaration(statement) &&
-        ts.isUnionTypeNode(statement.type)
-      ) {
-        const analysisResult: PublicUnionDiscriminatorAnalysisResult =
-          analyzePublicUnionDiscriminator({
-            declarationIndex: input.declarationIndex,
-            sourceFile,
-            typeAlias: statement,
-            unionTypeNode: statement.type,
-          });
+    for (const sourceFile of input.sourceFiles) {
+        for (const statement of sourceFile.statements) {
+            if (
+                ts.isTypeAliasDeclaration(statement) &&
+                isExportedDeclaration(statement) &&
+                ts.isUnionTypeNode(statement.type)
+            ) {
+                const analysisResult: PublicUnionDiscriminatorAnalysisResult =
+                    analyzePublicUnionDiscriminator({
+                        declarationIndex: input.declarationIndex,
+                        sourceFile,
+                        typeAlias: statement,
+                        unionTypeNode: statement.type,
+                    });
 
-        if (analysisResult.diagnostic !== undefined) {
-          diagnostics.push(analysisResult.diagnostic);
+                if (analysisResult.diagnostic !== undefined) {
+                    diagnostics.push(analysisResult.diagnostic);
+                }
+
+                if (analysisResult.publicUnionDescriptor !== undefined) {
+                    publicUnionDescriptors.set(
+                        analysisResult.publicUnionDescriptor.unionName,
+                        analysisResult.publicUnionDescriptor
+                    );
+                }
+            }
         }
-
-        if (analysisResult.publicUnionDescriptor !== undefined) {
-          publicUnionDescriptors.set(
-            analysisResult.publicUnionDescriptor.unionName,
-            analysisResult.publicUnionDescriptor,
-          );
-        }
-      }
     }
-  }
 
-  return { diagnostics, publicUnionDescriptors };
+    return { diagnostics, publicUnionDescriptors };
 }
 
 interface PublicUnionDiscriminatorAnalysisResult {
-  readonly diagnostic?: TstsDiagnostic | undefined;
-  readonly publicUnionDescriptor?: PublicUnionDescriptor | undefined;
+    readonly diagnostic?: TstsDiagnostic | undefined;
+    readonly publicUnionDescriptor?: PublicUnionDescriptor | undefined;
 }
 
 function analyzePublicUnionDiscriminator(input: {
-  readonly declarationIndex: DeclarationIndex;
-  readonly sourceFile: ts.SourceFile;
-  readonly typeAlias: ts.TypeAliasDeclaration;
-  readonly unionTypeNode: ts.UnionTypeNode;
+    readonly declarationIndex: DeclarationIndex;
+    readonly sourceFile: ts.SourceFile;
+    readonly typeAlias: ts.TypeAliasDeclaration;
+    readonly unionTypeNode: ts.UnionTypeNode;
 }): PublicUnionDiscriminatorAnalysisResult {
-  const variants: RequiredPropertyMap[] = [];
+    const variants: RequiredPropertyMap[] = [];
 
-  for (const typeNode of input.unionTypeNode.types) {
-    const variant: RequiredPropertyMap | undefined =
-      collectRequiredProperties({
-        declarationIndex: input.declarationIndex,
-        typeNode,
-        visitedTypeNames: new Set(),
-      });
+    for (const typeNode of input.unionTypeNode.types) {
+        const variant: RequiredPropertyMap | undefined = collectRequiredProperties({
+            declarationIndex: input.declarationIndex,
+            typeNode,
+            visitedTypeNames: new Set(),
+        });
 
-    if (variant === undefined) {
-      return {};
+        if (variant === undefined) {
+            return {};
+        }
+
+        variants.push(variant);
     }
 
-    variants.push(variant);
-  }
+    if (variants.length < 2) {
+        return {};
+    }
 
-  if (variants.length < 2) {
-    return {};
-  }
+    const discriminatorAnalysis: DiscriminatorAnalysis = analyzeDiscriminatorCandidates(variants);
 
-  const discriminatorAnalysis: DiscriminatorAnalysis =
-    analyzeDiscriminatorCandidates(variants);
+    if (discriminatorAnalysis.validDiscriminator !== undefined) {
+        return {
+            publicUnionDescriptor: {
+                discriminatorFieldName: discriminatorAnalysis.validDiscriminator.fieldName,
+                discriminatorValues: discriminatorAnalysis.validDiscriminator.literalValues,
+                unionName: input.typeAlias.name.text,
+            },
+        };
+    }
 
-  if (discriminatorAnalysis.validDiscriminator !== undefined) {
-    return {
-      publicUnionDescriptor: {
-        discriminatorFieldName: discriminatorAnalysis.validDiscriminator
-          .fieldName,
-        discriminatorValues: discriminatorAnalysis.validDiscriminator
-          .literalValues,
-        unionName: input.typeAlias.name.text,
-      },
-    };
-  }
-
-  const location: ts.LineAndCharacter =
-    input.sourceFile.getLineAndCharacterOfPosition(
-      input.typeAlias.name.getStart(input.sourceFile),
+    const location: ts.LineAndCharacter = input.sourceFile.getLineAndCharacterOfPosition(
+        input.typeAlias.name.getStart(input.sourceFile)
     );
 
-  return {
-    diagnostic: {
-      column: location.character + 1,
-      filePath: input.sourceFile.fileName,
-      line: location.line + 1,
-      message: formatDiscriminatorFailureMessage({
-        analysis: discriminatorAnalysis,
-        unionName: input.typeAlias.name.text,
-      }),
-      ruleId: 'public-union-discriminator',
-      severity: 'error',
-    },
-  };
+    return {
+        diagnostic: {
+            column: location.character + 1,
+            filePath: input.sourceFile.fileName,
+            line: location.line + 1,
+            message: formatDiscriminatorFailureMessage({
+                analysis: discriminatorAnalysis,
+                unionName: input.typeAlias.name.text,
+            }),
+            ruleId: 'public-union-discriminator',
+            severity: 'error',
+        },
+    };
 }
 
 interface CollectRequiredStringLiteralPropertiesInput {
-  readonly declarationIndex: DeclarationIndex;
-  readonly typeNode: ts.TypeNode;
-  readonly visitedTypeNames: ReadonlySet<string>;
+    readonly declarationIndex: DeclarationIndex;
+    readonly typeNode: ts.TypeNode;
+    readonly visitedTypeNames: ReadonlySet<string>;
 }
 
 function collectRequiredProperties(
-  input: CollectRequiredStringLiteralPropertiesInput,
+    input: CollectRequiredStringLiteralPropertiesInput
 ): RequiredPropertyMap | undefined {
-  if (ts.isParenthesizedTypeNode(input.typeNode)) {
-    return collectRequiredProperties({
-      ...input,
-      typeNode: input.typeNode.type,
-    });
-  }
+    if (ts.isParenthesizedTypeNode(input.typeNode)) {
+        return collectRequiredProperties({
+            ...input,
+            typeNode: input.typeNode.type,
+        });
+    }
 
-  if (ts.isTypeLiteralNode(input.typeNode)) {
-    return collectPropertiesFromMembers(input.typeNode.members);
-  }
+    if (ts.isTypeLiteralNode(input.typeNode)) {
+        return collectPropertiesFromMembers(input.typeNode.members);
+    }
 
-  if (ts.isIntersectionTypeNode(input.typeNode)) {
-    return collectPropertiesFromIntersection(input);
-  }
+    if (ts.isIntersectionTypeNode(input.typeNode)) {
+        return collectPropertiesFromIntersection(input);
+    }
 
-  if (ts.isTypeReferenceNode(input.typeNode)) {
-    return collectPropertiesFromTypeReference(input);
-  }
+    if (ts.isTypeReferenceNode(input.typeNode)) {
+        return collectPropertiesFromTypeReference(input);
+    }
 
-  return undefined;
+    return undefined;
 }
 
 function collectPropertiesFromIntersection(
-  input: CollectRequiredStringLiteralPropertiesInput,
+    input: CollectRequiredStringLiteralPropertiesInput
 ): RequiredPropertyMap | undefined {
-  if (!ts.isIntersectionTypeNode(input.typeNode)) {
-    return undefined;
-  }
-
-  const intersectionTypeNode: ts.IntersectionTypeNode = input.typeNode;
-  const properties: Map<string, RequiredProperty> = new Map();
-
-  for (const typeNode of intersectionTypeNode.types) {
-    const memberProperties: RequiredPropertyMap | undefined =
-      collectRequiredProperties({
-        ...input,
-        typeNode,
-      });
-
-    if (memberProperties === undefined) {
-      return undefined;
+    if (!ts.isIntersectionTypeNode(input.typeNode)) {
+        return undefined;
     }
 
-    for (const [propertyName, property] of memberProperties) {
-      properties.set(propertyName, property);
-    }
-  }
+    const intersectionTypeNode: ts.IntersectionTypeNode = input.typeNode;
+    const properties: Map<string, RequiredProperty> = new Map();
 
-  return properties;
+    for (const typeNode of intersectionTypeNode.types) {
+        const memberProperties: RequiredPropertyMap | undefined = collectRequiredProperties({
+            ...input,
+            typeNode,
+        });
+
+        if (memberProperties === undefined) {
+            return undefined;
+        }
+
+        for (const [propertyName, property] of memberProperties) {
+            properties.set(propertyName, property);
+        }
+    }
+
+    return properties;
 }
 
 function collectPropertiesFromTypeReference(
-  input: CollectRequiredStringLiteralPropertiesInput,
+    input: CollectRequiredStringLiteralPropertiesInput
 ): RequiredPropertyMap | undefined {
-  if (!ts.isTypeReferenceNode(input.typeNode)) {
+    if (!ts.isTypeReferenceNode(input.typeNode)) {
+        return undefined;
+    }
+
+    const typeReferenceNode: ts.TypeReferenceNode = input.typeNode;
+
+    if (!ts.isIdentifier(typeReferenceNode.typeName)) {
+        return undefined;
+    }
+
+    const typeName: string = typeReferenceNode.typeName.text;
+
+    if (input.visitedTypeNames.has(typeName)) {
+        return undefined;
+    }
+
+    const visitedTypeNames: Set<string> = new Set(input.visitedTypeNames);
+    visitedTypeNames.add(typeName);
+
+    const interfaceDeclaration: ts.InterfaceDeclaration | undefined =
+        input.declarationIndex.interfaces.get(typeName);
+
+    if (interfaceDeclaration !== undefined) {
+        return collectPropertiesFromInterface({
+            declarationIndex: input.declarationIndex,
+            interfaceDeclaration,
+            visitedTypeNames,
+        });
+    }
+
+    const typeAliasDeclaration: ts.TypeAliasDeclaration | undefined =
+        input.declarationIndex.typeAliases.get(typeName);
+
+    if (typeAliasDeclaration !== undefined) {
+        return collectRequiredProperties({
+            declarationIndex: input.declarationIndex,
+            typeNode: typeAliasDeclaration.type,
+            visitedTypeNames,
+        });
+    }
+
     return undefined;
-  }
-
-  const typeReferenceNode: ts.TypeReferenceNode = input.typeNode;
-
-  if (!ts.isIdentifier(typeReferenceNode.typeName)) {
-    return undefined;
-  }
-
-  const typeName: string = typeReferenceNode.typeName.text;
-
-  if (input.visitedTypeNames.has(typeName)) {
-    return undefined;
-  }
-
-  const visitedTypeNames: Set<string> = new Set(input.visitedTypeNames);
-  visitedTypeNames.add(typeName);
-
-  const interfaceDeclaration: ts.InterfaceDeclaration | undefined =
-    input.declarationIndex.interfaces.get(typeName);
-
-  if (interfaceDeclaration !== undefined) {
-    return collectPropertiesFromInterface({
-      declarationIndex: input.declarationIndex,
-      interfaceDeclaration,
-      visitedTypeNames,
-    });
-  }
-
-  const typeAliasDeclaration: ts.TypeAliasDeclaration | undefined =
-    input.declarationIndex.typeAliases.get(typeName);
-
-  if (typeAliasDeclaration !== undefined) {
-    return collectRequiredProperties({
-      declarationIndex: input.declarationIndex,
-      typeNode: typeAliasDeclaration.type,
-      visitedTypeNames,
-    });
-  }
-
-  return undefined;
 }
 
 function collectPropertiesFromInterface(input: {
-  readonly declarationIndex: DeclarationIndex;
-  readonly interfaceDeclaration: ts.InterfaceDeclaration;
-  readonly visitedTypeNames: ReadonlySet<string>;
+    readonly declarationIndex: DeclarationIndex;
+    readonly interfaceDeclaration: ts.InterfaceDeclaration;
+    readonly visitedTypeNames: ReadonlySet<string>;
 }): RequiredPropertyMap | undefined {
-  const properties: Map<string, RequiredProperty> = new Map();
+    const properties: Map<string, RequiredProperty> = new Map();
 
-  for (const heritageClause of input.interfaceDeclaration.heritageClauses ?? []) {
-    for (const heritageType of heritageClause.types) {
-      if (!ts.isIdentifier(heritageType.expression)) {
-        return undefined;
-      }
+    for (const heritageClause of input.interfaceDeclaration.heritageClauses ?? []) {
+        for (const heritageType of heritageClause.types) {
+            if (!ts.isIdentifier(heritageType.expression)) {
+                return undefined;
+            }
 
-      const inheritedProperties: RequiredPropertyMap | undefined =
-        collectRequiredProperties({
-          declarationIndex: input.declarationIndex,
-          typeNode: ts.factory.createTypeReferenceNode(
-            heritageType.expression.text,
-          ),
-          visitedTypeNames: input.visitedTypeNames,
-        });
+            const inheritedProperties: RequiredPropertyMap | undefined = collectRequiredProperties({
+                declarationIndex: input.declarationIndex,
+                typeNode: ts.factory.createTypeReferenceNode(heritageType.expression.text),
+                visitedTypeNames: input.visitedTypeNames,
+            });
 
-      if (inheritedProperties === undefined) {
-        return undefined;
-      }
+            if (inheritedProperties === undefined) {
+                return undefined;
+            }
 
-      for (const [propertyName, property] of inheritedProperties) {
-        properties.set(propertyName, property);
-      }
+            for (const [propertyName, property] of inheritedProperties) {
+                properties.set(propertyName, property);
+            }
+        }
     }
-  }
 
-  for (const [propertyName, property] of collectPropertiesFromMembers(
-    input.interfaceDeclaration.members,
-  )) {
-    properties.set(propertyName, property);
-  }
+    for (const [propertyName, property] of collectPropertiesFromMembers(
+        input.interfaceDeclaration.members
+    )) {
+        properties.set(propertyName, property);
+    }
 
-  return properties;
+    return properties;
 }
 
-function collectPropertiesFromMembers(
-  members: ts.NodeArray<ts.TypeElement>,
-): RequiredPropertyMap {
-  const properties: Map<string, RequiredProperty> = new Map();
+function collectPropertiesFromMembers(members: ts.NodeArray<ts.TypeElement>): RequiredPropertyMap {
+    const properties: Map<string, RequiredProperty> = new Map();
 
-  for (const member of members) {
-    if (
-      ts.isPropertySignature(member) &&
-      member.questionToken === undefined &&
-      member.type !== undefined
-    ) {
-      const propertyName: string | undefined = getPropertyNameText(member.name);
-      const literalValue: string | undefined = getStringLiteralTypeValue(
-        member.type,
-      );
+    for (const member of members) {
+        if (
+            ts.isPropertySignature(member) &&
+            member.questionToken === undefined &&
+            member.type !== undefined
+        ) {
+            const propertyName: string | undefined = getPropertyNameText(member.name);
+            const literalValue: string | undefined = getStringLiteralTypeValue(member.type);
 
-      if (propertyName !== undefined) {
-        properties.set(propertyName, { literalValue });
-      }
+            if (propertyName !== undefined) {
+                properties.set(propertyName, { literalValue });
+            }
+        }
     }
-  }
 
-  return properties;
+    return properties;
 }
 
 function getPropertyNameText(name: ts.PropertyName): string | undefined {
-  if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
-    return name.text;
-  }
+    if (ts.isIdentifier(name) || ts.isStringLiteral(name)) {
+        return name.text;
+    }
 
-  return undefined;
+    return undefined;
 }
 
 function getStringLiteralTypeValue(typeNode: ts.TypeNode): string | undefined {
-  if (
-    ts.isLiteralTypeNode(typeNode) &&
-    ts.isStringLiteral(typeNode.literal)
-  ) {
-    return typeNode.literal.text;
-  }
+    if (ts.isLiteralTypeNode(typeNode) && ts.isStringLiteral(typeNode.literal)) {
+        return typeNode.literal.text;
+    }
 
-  return undefined;
+    return undefined;
 }
 
 interface DiscriminatorAnalysis {
-  readonly candidateFailures: readonly DiscriminatorCandidateFailure[];
-  readonly validDiscriminator?: ValidDiscriminator | undefined;
+    readonly candidateFailures: readonly DiscriminatorCandidateFailure[];
+    readonly validDiscriminator?: ValidDiscriminator | undefined;
 }
 
 interface DiscriminatorCandidateFailure {
-  readonly duplicateValues: ReadonlyMap<string, number>;
-  readonly fieldName: string;
-  readonly nonLiteralVariantCount: number;
+    readonly duplicateValues: ReadonlyMap<string, number>;
+    readonly fieldName: string;
+    readonly nonLiteralVariantCount: number;
 }
 
 interface ValidDiscriminator {
-  readonly fieldName: string;
-  readonly literalValues: readonly string[];
+    readonly fieldName: string;
+    readonly literalValues: readonly string[];
 }
 
 function analyzeDiscriminatorCandidates(
-  variants: readonly RequiredPropertyMap[],
+    variants: readonly RequiredPropertyMap[]
 ): DiscriminatorAnalysis {
-  const candidateFieldNames: string[] = [...variants[0]?.keys() ?? []].filter(
-    (fieldName: string): boolean =>
-      variants.every((variant: RequiredPropertyMap): boolean =>
-        variant.has(fieldName),
-      ),
-  );
-  const candidateFailures: DiscriminatorCandidateFailure[] = [];
-
-  for (const fieldName of candidateFieldNames) {
-    const valueCounts: Map<string, number> = new Map();
-    let nonLiteralVariantCount: number = 0;
-
-    for (const variant of variants) {
-      const property: RequiredProperty | undefined = variant.get(fieldName);
-      const literalValue: string | undefined = property?.literalValue;
-
-      if (literalValue !== undefined) {
-        valueCounts.set(literalValue, (valueCounts.get(literalValue) ?? 0) + 1);
-      } else {
-        nonLiteralVariantCount += 1;
-      }
-    }
-
-    const duplicateValues: Map<string, number> = new Map(
-      [...valueCounts].filter((entry: readonly [string, number]): boolean => {
-        const duplicateCount: number = entry[1];
-
-        return duplicateCount > 1;
-      }),
+    const candidateFieldNames: string[] = [...(variants[0]?.keys() ?? [])].filter(
+        (fieldName: string): boolean =>
+            variants.every((variant: RequiredPropertyMap): boolean => variant.has(fieldName))
     );
+    const candidateFailures: DiscriminatorCandidateFailure[] = [];
 
-    if (
-      nonLiteralVariantCount === 0 &&
-      duplicateValues.size === 0 &&
-      valueCounts.size === variants.length
-    ) {
-      return {
-        candidateFailures,
-        validDiscriminator: {
-          fieldName,
-          literalValues: [...valueCounts.keys()],
-        },
-      };
+    for (const fieldName of candidateFieldNames) {
+        const valueCounts: Map<string, number> = new Map();
+        let nonLiteralVariantCount: number = 0;
+
+        for (const variant of variants) {
+            const property: RequiredProperty | undefined = variant.get(fieldName);
+            const literalValue: string | undefined = property?.literalValue;
+
+            if (literalValue !== undefined) {
+                valueCounts.set(literalValue, (valueCounts.get(literalValue) ?? 0) + 1);
+            } else {
+                nonLiteralVariantCount += 1;
+            }
+        }
+
+        const duplicateValues: Map<string, number> = new Map(
+            [...valueCounts].filter((entry: readonly [string, number]): boolean => {
+                const duplicateCount: number = entry[1];
+
+                return duplicateCount > 1;
+            })
+        );
+
+        if (
+            nonLiteralVariantCount === 0 &&
+            duplicateValues.size === 0 &&
+            valueCounts.size === variants.length
+        ) {
+            return {
+                candidateFailures,
+                validDiscriminator: {
+                    fieldName,
+                    literalValues: [...valueCounts.keys()],
+                },
+            };
+        }
+
+        if (valueCounts.size > 0) {
+            candidateFailures.push({
+                duplicateValues,
+                fieldName,
+                nonLiteralVariantCount,
+            });
+        }
     }
 
-    if (valueCounts.size > 0) {
-      candidateFailures.push({
-        duplicateValues,
-        fieldName,
-        nonLiteralVariantCount,
-      });
-    }
-  }
-
-  return { candidateFailures };
+    return { candidateFailures };
 }
 
 function checkSourceFilePublicUnionDispatch(input: {
-  readonly checker: ts.TypeChecker;
-  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
-  readonly sourceFile: ts.SourceFile;
+    readonly checker: ts.TypeChecker;
+    readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+    readonly sourceFile: ts.SourceFile;
 }): readonly TstsDiagnostic[] {
-  const diagnostics: TstsDiagnostic[] = [];
+    const diagnostics: TstsDiagnostic[] = [];
 
-  function visit(node: ts.Node): void {
-    if (ts.isSwitchStatement(node)) {
-      const diagnostic: TstsDiagnostic | undefined =
-        checkPublicUnionSwitchStatement({
-          checker: input.checker,
-          publicUnionDescriptors: input.publicUnionDescriptors,
-          sourceFile: input.sourceFile,
-          switchStatement: node,
-        });
+    function visit(node: ts.Node): void {
+        if (ts.isSwitchStatement(node)) {
+            const diagnostic: TstsDiagnostic | undefined = checkPublicUnionSwitchStatement({
+                checker: input.checker,
+                publicUnionDescriptors: input.publicUnionDescriptors,
+                sourceFile: input.sourceFile,
+                switchStatement: node,
+            });
 
-      if (diagnostic !== undefined) {
-        diagnostics.push(diagnostic);
-      }
+            if (diagnostic !== undefined) {
+                diagnostics.push(diagnostic);
+            }
+        }
+
+        if (ts.isIfStatement(node)) {
+            const diagnostic: TstsDiagnostic | undefined = checkPublicUnionIfStatement({
+                checker: input.checker,
+                ifStatement: node,
+                publicUnionDescriptors: input.publicUnionDescriptors,
+                sourceFile: input.sourceFile,
+            });
+
+            if (diagnostic !== undefined) {
+                diagnostics.push(diagnostic);
+            }
+        }
+
+        ts.forEachChild(node, visit);
     }
 
-    if (ts.isIfStatement(node)) {
-      const diagnostic: TstsDiagnostic | undefined =
-        checkPublicUnionIfStatement({
-          checker: input.checker,
-          ifStatement: node,
-          publicUnionDescriptors: input.publicUnionDescriptors,
-          sourceFile: input.sourceFile,
-        });
+    visit(input.sourceFile);
 
-      if (diagnostic !== undefined) {
-        diagnostics.push(diagnostic);
-      }
-    }
-
-    ts.forEachChild(node, visit);
-  }
-
-  visit(input.sourceFile);
-
-  return diagnostics;
+    return diagnostics;
 }
 
 function checkPublicUnionSwitchStatement(input: {
-  readonly checker: ts.TypeChecker;
-  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
-  readonly sourceFile: ts.SourceFile;
-  readonly switchStatement: ts.SwitchStatement;
+    readonly checker: ts.TypeChecker;
+    readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+    readonly sourceFile: ts.SourceFile;
+    readonly switchStatement: ts.SwitchStatement;
 }): TstsDiagnostic | undefined {
-  if (!ts.isPropertyAccessExpression(input.switchStatement.expression)) {
-    return undefined;
-  }
-
-  const descriptor: PublicUnionDescriptor | undefined =
-    getPublicUnionDescriptorForPropertyAccess({
-      checker: input.checker,
-      propertyAccessExpression: input.switchStatement.expression,
-      publicUnionDescriptors: input.publicUnionDescriptors,
-    });
-
-  if (descriptor === undefined) {
-    return undefined;
-  }
-
-  const handledValues: Set<string> = new Set();
-
-  for (const clause of input.switchStatement.caseBlock.clauses) {
-    if (
-      ts.isCaseClause(clause) &&
-      ts.isStringLiteral(clause.expression)
-    ) {
-      handledValues.add(clause.expression.text);
+    if (!ts.isPropertyAccessExpression(input.switchStatement.expression)) {
+        return undefined;
     }
-  }
 
-  const missingValues: readonly string[] = descriptor.discriminatorValues.filter(
-    (literalValue: string): boolean => !handledValues.has(literalValue),
-  );
-
-  if (missingValues.length === 0) {
-    return undefined;
-  }
-
-  const location: ts.LineAndCharacter =
-    input.sourceFile.getLineAndCharacterOfPosition(
-      input.switchStatement.expression.getStart(input.sourceFile),
+    const descriptor: PublicUnionDescriptor | undefined = getPublicUnionDescriptorForPropertyAccess(
+        {
+            checker: input.checker,
+            propertyAccessExpression: input.switchStatement.expression,
+            publicUnionDescriptors: input.publicUnionDescriptors,
+        }
     );
 
-  return {
-    column: location.character + 1,
-    filePath: input.sourceFile.fileName,
-    line: location.line + 1,
-    message: `Switch over public union ${descriptor.unionName}.${descriptor.discriminatorFieldName} must handle every variant. Missing cases: ${missingValues.join(', ')}.`,
-    ruleId: 'public-union-exhaustive-dispatch',
-    severity: 'error',
-  };
+    if (descriptor === undefined) {
+        return undefined;
+    }
+
+    const handledValues: Set<string> = new Set();
+
+    for (const clause of input.switchStatement.caseBlock.clauses) {
+        if (ts.isCaseClause(clause) && ts.isStringLiteral(clause.expression)) {
+            handledValues.add(clause.expression.text);
+        }
+    }
+
+    const missingValues: readonly string[] = descriptor.discriminatorValues.filter(
+        (literalValue: string): boolean => !handledValues.has(literalValue)
+    );
+
+    if (missingValues.length === 0) {
+        return undefined;
+    }
+
+    const location: ts.LineAndCharacter = input.sourceFile.getLineAndCharacterOfPosition(
+        input.switchStatement.expression.getStart(input.sourceFile)
+    );
+
+    return {
+        column: location.character + 1,
+        filePath: input.sourceFile.fileName,
+        line: location.line + 1,
+        message: `Switch over public union ${descriptor.unionName}.${descriptor.discriminatorFieldName} must handle every variant. Missing cases: ${missingValues.join(', ')}.`,
+        ruleId: 'public-union-exhaustive-dispatch',
+        severity: 'error',
+    };
 }
 
 function checkPublicUnionIfStatement(input: {
-  readonly checker: ts.TypeChecker;
-  readonly ifStatement: ts.IfStatement;
-  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
-  readonly sourceFile: ts.SourceFile;
+    readonly checker: ts.TypeChecker;
+    readonly ifStatement: ts.IfStatement;
+    readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+    readonly sourceFile: ts.SourceFile;
 }): TstsDiagnostic | undefined {
-  const propertyAccessExpression: ts.PropertyAccessExpression | undefined =
-    getComparedPropertyAccessExpression(input.ifStatement.expression);
+    const propertyAccessExpression: ts.PropertyAccessExpression | undefined =
+        getComparedPropertyAccessExpression(input.ifStatement.expression);
 
-  if (propertyAccessExpression === undefined) {
-    return undefined;
-  }
+    if (propertyAccessExpression === undefined) {
+        return undefined;
+    }
 
-  const descriptor: PublicUnionDescriptor | undefined =
-    getPublicUnionDescriptorForPropertyAccess({
-      checker: input.checker,
-      propertyAccessExpression,
-      publicUnionDescriptors: input.publicUnionDescriptors,
-    });
-
-  if (descriptor === undefined) {
-    return undefined;
-  }
-
-  const location: ts.LineAndCharacter =
-    input.sourceFile.getLineAndCharacterOfPosition(
-      input.ifStatement.expression.getStart(input.sourceFile),
+    const descriptor: PublicUnionDescriptor | undefined = getPublicUnionDescriptorForPropertyAccess(
+        {
+            checker: input.checker,
+            propertyAccessExpression,
+            publicUnionDescriptors: input.publicUnionDescriptors,
+        }
     );
 
-  return {
-    column: location.character + 1,
-    filePath: input.sourceFile.fileName,
-    line: location.line + 1,
-    message: `Dispatch over public union ${descriptor.unionName}.${descriptor.discriminatorFieldName} must use an exhaustive switch, not an if statement.`,
-    ruleId: 'public-union-exhaustive-dispatch',
-    severity: 'error',
-  };
+    if (descriptor === undefined) {
+        return undefined;
+    }
+
+    const location: ts.LineAndCharacter = input.sourceFile.getLineAndCharacterOfPosition(
+        input.ifStatement.expression.getStart(input.sourceFile)
+    );
+
+    return {
+        column: location.character + 1,
+        filePath: input.sourceFile.fileName,
+        line: location.line + 1,
+        message: `Dispatch over public union ${descriptor.unionName}.${descriptor.discriminatorFieldName} must use an exhaustive switch, not an if statement.`,
+        ruleId: 'public-union-exhaustive-dispatch',
+        severity: 'error',
+    };
 }
 
 function getComparedPropertyAccessExpression(
-  expression: ts.Expression,
+    expression: ts.Expression
 ): ts.PropertyAccessExpression | undefined {
-  if (!ts.isBinaryExpression(expression)) {
+    if (!ts.isBinaryExpression(expression)) {
+        return undefined;
+    }
+
+    if (
+        expression.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
+        expression.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken
+    ) {
+        return undefined;
+    }
+
+    if (ts.isPropertyAccessExpression(expression.left) && ts.isStringLiteral(expression.right)) {
+        return expression.left;
+    }
+
+    if (ts.isPropertyAccessExpression(expression.right) && ts.isStringLiteral(expression.left)) {
+        return expression.right;
+    }
+
     return undefined;
-  }
-
-  if (
-    expression.operatorToken.kind !== ts.SyntaxKind.EqualsEqualsEqualsToken &&
-    expression.operatorToken.kind !== ts.SyntaxKind.ExclamationEqualsEqualsToken
-  ) {
-    return undefined;
-  }
-
-  if (
-    ts.isPropertyAccessExpression(expression.left) &&
-    ts.isStringLiteral(expression.right)
-  ) {
-    return expression.left;
-  }
-
-  if (
-    ts.isPropertyAccessExpression(expression.right) &&
-    ts.isStringLiteral(expression.left)
-  ) {
-    return expression.right;
-  }
-
-  return undefined;
 }
 
 function getPublicUnionDescriptorForPropertyAccess(input: {
-  readonly checker: ts.TypeChecker;
-  readonly propertyAccessExpression: ts.PropertyAccessExpression;
-  readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
+    readonly checker: ts.TypeChecker;
+    readonly propertyAccessExpression: ts.PropertyAccessExpression;
+    readonly publicUnionDescriptors: ReadonlyMap<string, PublicUnionDescriptor>;
 }): PublicUnionDescriptor | undefined {
-  const receiverType: ts.Type = input.checker.getTypeAtLocation(
-    input.propertyAccessExpression.expression,
-  );
-  const unionName: string | undefined =
-    receiverType.aliasSymbol?.getName() ??
-    input.checker.typeToString(receiverType);
-  const descriptor: PublicUnionDescriptor | undefined =
-    input.publicUnionDescriptors.get(unionName);
+    const receiverType: ts.Type = input.checker.getTypeAtLocation(
+        input.propertyAccessExpression.expression
+    );
+    const unionName: string | undefined =
+        receiverType.aliasSymbol?.getName() ?? input.checker.typeToString(receiverType);
+    const descriptor: PublicUnionDescriptor | undefined =
+        input.publicUnionDescriptors.get(unionName);
 
-  if (descriptor === undefined) {
-    return undefined;
-  }
+    if (descriptor === undefined) {
+        return undefined;
+    }
 
-  if (
-    input.propertyAccessExpression.name.text !==
-    descriptor.discriminatorFieldName
-  ) {
-    return undefined;
-  }
+    if (input.propertyAccessExpression.name.text !== descriptor.discriminatorFieldName) {
+        return undefined;
+    }
 
-  return descriptor;
+    return descriptor;
 }
 
 function formatDiscriminatorFailureMessage(input: {
-  readonly analysis: DiscriminatorAnalysis;
-  readonly unionName: string;
+    readonly analysis: DiscriminatorAnalysis;
+    readonly unionName: string;
 }): string {
-  if (input.analysis.candidateFailures.length === 0) {
-    return `Public union ${input.unionName} must have one required discriminator field with unique literal values across all variants. No required string-literal field is present in every variant.`;
-  }
+    if (input.analysis.candidateFailures.length === 0) {
+        return `Public union ${input.unionName} must have one required discriminator field with unique literal values across all variants. No required string-literal field is present in every variant.`;
+    }
 
-  const candidateSummaries: string = input.analysis.candidateFailures
-    .map((failure: DiscriminatorCandidateFailure): string => {
-      const failureReasons: string[] = [];
+    const candidateSummaries: string = input.analysis.candidateFailures
+        .map((failure: DiscriminatorCandidateFailure): string => {
+            const failureReasons: string[] = [];
 
-      if (failure.nonLiteralVariantCount > 0) {
-        const variantWord: string =
-          failure.nonLiteralVariantCount === 1 ? 'variant' : 'variants';
-        failureReasons.push(
-          `is not a string literal in ${failure.nonLiteralVariantCount} ${variantWord}`,
-        );
-      }
+            if (failure.nonLiteralVariantCount > 0) {
+                const variantWord: string =
+                    failure.nonLiteralVariantCount === 1 ? 'variant' : 'variants';
+                failureReasons.push(
+                    `is not a string literal in ${failure.nonLiteralVariantCount} ${variantWord}`
+                );
+            }
 
-      if (failure.duplicateValues.size > 0) {
-        const duplicateSummary: string = [...failure.duplicateValues]
-          .map((entry: readonly [string, number]): string => {
-            const literalValue: string = entry[0];
-            const occurrenceCount: number = entry[1];
+            if (failure.duplicateValues.size > 0) {
+                const duplicateSummary: string = [...failure.duplicateValues]
+                    .map((entry: readonly [string, number]): string => {
+                        const literalValue: string = entry[0];
+                        const occurrenceCount: number = entry[1];
 
-            return `"${literalValue}" appears in ${occurrenceCount} variants`;
-          })
-          .join(', ');
+                        return `"${literalValue}" appears in ${occurrenceCount} variants`;
+                    })
+                    .join(', ');
 
-        failureReasons.push(`reuses ${duplicateSummary}`);
-      }
+                failureReasons.push(`reuses ${duplicateSummary}`);
+            }
 
-      if (failureReasons.length === 0) {
-        return `"${failure.fieldName}" is present in every variant but does not uniquely identify all variants`;
-      }
+            if (failureReasons.length === 0) {
+                return `"${failure.fieldName}" is present in every variant but does not uniquely identify all variants`;
+            }
 
-      return `"${failure.fieldName}" ${failureReasons.join(' and ')}`;
-    })
-    .join('; ');
+            return `"${failure.fieldName}" ${failureReasons.join(' and ')}`;
+        })
+        .join('; ');
 
-  return `Public union ${input.unionName} must have one required discriminator field with unique literal values across all variants. Candidate ${candidateSummaries}.`;
+    return `Public union ${input.unionName} must have one required discriminator field with unique literal values across all variants. Candidate ${candidateSummaries}.`;
 }
 
 function isExportedDeclaration(node: ts.Node): boolean {
-  const modifiers: readonly ts.ModifierLike[] | undefined =
-    ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+    const modifiers: readonly ts.ModifierLike[] | undefined = ts.canHaveModifiers(node)
+        ? ts.getModifiers(node)
+        : undefined;
 
-  return (
-    modifiers?.some(
-      (modifier: ts.ModifierLike): boolean =>
-        modifier.kind === ts.SyntaxKind.ExportKeyword,
-    ) ?? false
-  );
+    return (
+        modifiers?.some(
+            (modifier: ts.ModifierLike): boolean => modifier.kind === ts.SyntaxKind.ExportKeyword
+        ) ?? false
+    );
 }
 
 function toTstsDiagnostic(diagnostic: ts.Diagnostic): TstsDiagnostic {
-  const sourceFile: ts.SourceFile | undefined = diagnostic.file;
-  const start: number | undefined = diagnostic.start;
-  const location: ts.LineAndCharacter | undefined =
-    sourceFile !== undefined && start !== undefined
-      ? sourceFile.getLineAndCharacterOfPosition(start)
-      : undefined;
+    const sourceFile: ts.SourceFile | undefined = diagnostic.file;
+    const start: number | undefined = diagnostic.start;
+    const location: ts.LineAndCharacter | undefined =
+        sourceFile !== undefined && start !== undefined
+            ? sourceFile.getLineAndCharacterOfPosition(start)
+            : undefined;
 
-  return {
-    column: location === undefined ? undefined : location.character + 1,
-    filePath: sourceFile?.fileName,
-    line: location === undefined ? undefined : location.line + 1,
-    message: ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
-    ruleId: 'typescript-config',
-    severity: 'error',
-  };
+    return {
+        column: location === undefined ? undefined : location.character + 1,
+        filePath: sourceFile?.fileName,
+        line: location === undefined ? undefined : location.line + 1,
+        message: ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
+        ruleId: 'typescript-config',
+        severity: 'error',
+    };
 }
