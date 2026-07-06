@@ -1249,6 +1249,10 @@ function visitTypeSafeSerdesNode(input: {
                 : input.contractByPropertyName.get(propertyName);
 
         if (propertyName !== undefined && contract !== undefined) {
+            if (isWithinCanonicalSerdesDefinition(input.node, contract)) {
+                return;
+            }
+
             const observedType: string | undefined = getInvalidSerdesTypeDescription({
                 canonicalTypeName: contract.canonicalTypeName,
                 sourceFile: input.sourceFile,
@@ -1313,6 +1317,10 @@ function visitTypeSafeSerdesNode(input: {
                 : input.contractByPropertyName.get(propertyName);
 
         if (propertyName !== undefined && contract !== undefined) {
+            if (isWithinCanonicalSerdesDefinition(input.node, contract)) {
+                return;
+            }
+
             const observedSchema: string | undefined = getInvalidSerdesSchemaDescription({
                 canonicalSchemaName: contract.canonicalSchemaName,
                 expression: input.node.initializer,
@@ -1463,6 +1471,51 @@ function isCanonicalTypeReference(typeNode: ts.TypeNode, canonicalTypeName: stri
     }
 
     return typeNode.typeName.right.text === canonicalTypeName;
+}
+
+function isWithinCanonicalSerdesDefinition(
+    node: ts.Node,
+    contract: TstsTypeSafeSerdesContractConfig
+): boolean {
+    const canonicalTypeName: string = contract.canonicalTypeName.toLowerCase();
+    const canonicalSchemaName: string = contract.canonicalSchemaName.toLowerCase();
+
+    let current: ts.Node | undefined = node.parent;
+
+    while (current !== undefined) {
+        const declarationName: string | undefined = getNamedDeclarationText(current);
+
+        if (declarationName !== undefined) {
+            const normalizedDeclarationName: string = declarationName.toLowerCase();
+
+            if (
+                normalizedDeclarationName.includes(canonicalTypeName) ||
+                normalizedDeclarationName.includes(canonicalSchemaName)
+            ) {
+                return true;
+            }
+        }
+
+        current = current.parent;
+    }
+
+    return false;
+}
+
+function getNamedDeclarationText(node: ts.Node): string | undefined {
+    if (
+        (ts.isClassDeclaration(node) ||
+            ts.isFunctionDeclaration(node) ||
+            ts.isInterfaceDeclaration(node) ||
+            ts.isTypeAliasDeclaration(node) ||
+            ts.isVariableDeclaration(node)) &&
+        node.name !== undefined &&
+        ts.isIdentifier(node.name)
+    ) {
+        return node.name.text;
+    }
+
+    return undefined;
 }
 
 function getObjectLiteralPropertyNameText(name: ts.PropertyName): string | undefined {

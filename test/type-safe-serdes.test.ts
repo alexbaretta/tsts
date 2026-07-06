@@ -146,6 +146,51 @@ describe('type-safe persisted serdes rule', (): void => {
         assert.match(diagnostics[0]?.message ?? '', /z\.unknown/u);
     });
 
+    it('accepts canonical contract variant helpers only inside canonical declarations', async ():
+        Promise<void> => {
+        const configPath: string = await createTypeSafeSerdesFixture(`
+            interface SchemaBuilder {
+                optional(): SchemaBuilder;
+            }
+
+            declare const z: {
+                object(shape: unknown): SchemaBuilder;
+                unknown(): SchemaBuilder;
+            };
+
+            export type GatewayLifecycleRequestVariant<TGatewayRequest> = {
+                readonly gateway_request_type: 'terminal_publish';
+                readonly gateway_request: TGatewayRequest;
+            };
+
+            export type GatewayLifecycleRequest =
+                GatewayLifecycleRequestVariant<{ readonly txn_type: 'publish' }>;
+
+            export function gatewayLifecycleRequestVariantSchema(
+                gatewayRequestSchema: SchemaBuilder
+            ): SchemaBuilder {
+                return z.object({
+                    gateway_request_type: z.unknown(),
+                    gateway_request: gatewayRequestSchema,
+                });
+            }
+
+            export const GatewayLifecycleRequestSchema =
+                gatewayLifecycleRequestVariantSchema(z.unknown());
+
+            export interface UnsafeExternalDto {
+                readonly gateway_request: unknown;
+            }
+        `);
+
+        const result: TstsCheckResult = await checkProject({ configPath });
+        const diagnostics: readonly TstsDiagnostic[] = typeSafeSerdesDiagnostics(result);
+
+        assert.equal(diagnostics.length, 1);
+        assert.match(diagnostics[0]?.message ?? '', /UnsafeExternalDto|gateway_request/u);
+        assert.match(diagnostics[0]?.message ?? '', /unknown/u);
+    });
+
     it('ignores ordinary object literals with matching property names', async ():
         Promise<void> => {
         const configPath: string = await createTypeSafeSerdesFixture(`
