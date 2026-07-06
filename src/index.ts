@@ -28,6 +28,7 @@ export interface TstsWorkspaceConfig {
 
 export interface TstsConfig {
     readonly noAliasing?: TstsNoAliasingConfig | undefined;
+    readonly typeSafeSerdes?: TstsTypeSafeSerdesConfig | undefined;
     readonly unusedCode?: TstsUnusedCodeConfig | undefined;
     readonly workspaces: readonly TstsWorkspaceConfig[];
 }
@@ -39,6 +40,18 @@ export interface TstsNoAliasingConfig {
 
 export interface TstsUnusedCodeConfig {
     readonly severity?: TstsDiagnosticSeverity | undefined;
+}
+
+export interface TstsTypeSafeSerdesConfig {
+    readonly contracts: readonly TstsTypeSafeSerdesContractConfig[];
+    readonly severity?: TstsDiagnosticSeverity | undefined;
+}
+
+export interface TstsTypeSafeSerdesContractConfig {
+    readonly canonicalSchemaName: string;
+    readonly canonicalTypeName: string;
+    readonly contractName?: string | undefined;
+    readonly propertyNames: readonly string[];
 }
 
 export interface TstsCheckResult {
@@ -190,6 +203,15 @@ async function checkProjectForUnusedCode(input: {
                 ...checkNoAliasing({
                     graph,
                     severity: noAliasingSeverity,
+                })
+            );
+        }
+
+        if (config.typeSafeSerdes !== undefined) {
+            diagnostics.push(
+                ...checkTypeSafeSerdes({
+                    graph,
+                    config: config.typeSafeSerdes,
                 })
             );
         }
@@ -1180,6 +1202,432 @@ function getNamedExportIds(input: {
     return new Set(input.exportedIdsByName.get(input.name) ?? []);
 }
 
+function checkTypeSafeSerdes(input: {
+    readonly config: TstsTypeSafeSerdesConfig;
+    readonly graph: UnusedCodeGraph;
+}): readonly TstsDiagnostic[] {
+    const diagnostics: TstsDiagnostic[] = [];
+    const severity: TstsDiagnosticSeverity = input.config.severity ?? 'error';
+    const contractByPropertyName: Map<string, TstsTypeSafeSerdesContractConfig> = new Map();
+
+    for (const contract of input.config.contracts) {
+        for (const propertyName of contract.propertyNames) {
+            contractByPropertyName.set(propertyName, contract);
+        }
+    }
+
+    for (const workspace of input.graph.workspaces) {
+        for (const sourceFile of workspace.sourceFiles) {
+            visitTypeSafeSerdesNode({
+                contractByPropertyName,
+                diagnostics,
+                severity,
+                sourceFile,
+                node: sourceFile,
+            });
+        }
+    }
+
+    return diagnostics;
+}
+
+function visitTypeSafeSerdesNode(input: {
+    readonly contractByPropertyName: ReadonlyMap<string, TstsTypeSafeSerdesContractConfig>;
+    readonly diagnostics: TstsDiagnostic[];
+    readonly node: ts.Node;
+    readonly severity: TstsDiagnosticSeverity;
+    readonly sourceFile: ts.SourceFile;
+}): void {
+    if (
+        (ts.isPropertySignature(input.node) || ts.isPropertyDeclaration(input.node)) &&
+        input.node.type !== undefined
+    ) {
+        const propertyName: string | undefined = getPropertyNameText(input.node.name);
+        const contract: TstsTypeSafeSerdesContractConfig | undefined =
+            propertyName === undefined
+                ? undefined
+                : input.contractByPropertyName.get(propertyName);
+
+        if (propertyName !== undefined && contract !== undefined) {
+            const observedType: string | undefined = getInvalidSerdesTypeDescription({
+                canonicalTypeName: contract.canonicalTypeName,
+                sourceFile: input.sourceFile,
+                typeNode: input.node.type,
+            });
+
+            if (observedType !== undefined) {
+                input.diagnostics.push(
+                    createTypeSafeSerdesDiagnostic({
+                        contract,
+                        observed: observedType,
+                        propertyName,
+                        severity: input.severity,
+                        sourceFile: input.sourceFile,
+                        ruleSubject: 'type',
+                        node: input.node.name,
+                    })
+                );
+            }
+        }
+    }
+
+    if (ts.isParameter(input.node) && input.node.type !== undefined) {
+        const parameterName: string | undefined = ts.isIdentifier(input.node.name)
+            ? input.node.name.text
+            : undefined;
+        const contract: TstsTypeSafeSerdesContractConfig | undefined =
+            parameterName === undefined
+                ? undefined
+                : input.contractByPropertyName.get(parameterName);
+
+        if (parameterName !== undefined && contract !== undefined) {
+            const observedType: string | undefined = getInvalidSerdesTypeDescription({
+                canonicalTypeName: contract.canonicalTypeName,
+                sourceFile: input.sourceFile,
+                typeNode: input.node.type,
+            });
+
+            if (observedType !== undefined) {
+                input.diagnostics.push(
+                    createTypeSafeSerdesDiagnostic({
+                        contract,
+                        observed: observedType,
+                        propertyName: parameterName,
+                        severity: input.severity,
+                        sourceFile: input.sourceFile,
+                        ruleSubject: 'type',
+                        node: input.node.name,
+                    })
+                );
+            }
+        }
+    }
+
+    if (ts.isPropertyAssignment(input.node) && isZodObjectShapeProperty(input.node)) {
+        const propertyName: string | undefined = getObjectLiteralPropertyNameText(
+            input.node.name
+        );
+        const contract: TstsTypeSafeSerdesContractConfig | undefined =
+            propertyName === undefined
+                ? undefined
+                : input.contractByPropertyName.get(propertyName);
+
+        if (propertyName !== undefined && contract !== undefined) {
+            const observedSchema: string | undefined = getInvalidSerdesSchemaDescription({
+                canonicalSchemaName: contract.canonicalSchemaName,
+                expression: input.node.initializer,
+                sourceFile: input.sourceFile,
+            });
+
+            if (observedSchema !== undefined) {
+                input.diagnostics.push(
+                    createTypeSafeSerdesDiagnostic({
+                        contract,
+                        observed: observedSchema,
+                        propertyName,
+                        severity: input.severity,
+                        sourceFile: input.sourceFile,
+                        ruleSubject: 'schema',
+                        node: input.node.name,
+                    })
+                );
+            }
+        }
+    }
+
+    if (ts.isCallExpression(input.node)) {
+        const parsedPropertyName: string | undefined = getParsedSerdesPropertyName({
+            callExpression: input.node,
+            propertyNames: input.contractByPropertyName,
+        });
+        const contract: TstsTypeSafeSerdesContractConfig | undefined =
+            parsedPropertyName === undefined
+                ? undefined
+                : input.contractByPropertyName.get(parsedPropertyName);
+
+        if (parsedPropertyName !== undefined && contract !== undefined) {
+            const schemaExpression: ts.Expression | undefined = getParseCallSchemaExpression(
+                input.node
+            );
+
+            if (schemaExpression !== undefined) {
+                const observedSchema: string | undefined = getInvalidSerdesSchemaDescription({
+                    canonicalSchemaName: contract.canonicalSchemaName,
+                    expression: schemaExpression,
+                    sourceFile: input.sourceFile,
+                });
+
+                if (observedSchema !== undefined) {
+                    input.diagnostics.push(
+                        createTypeSafeSerdesDiagnostic({
+                            contract,
+                            observed: observedSchema,
+                            propertyName: parsedPropertyName,
+                            severity: input.severity,
+                            sourceFile: input.sourceFile,
+                            ruleSubject: 'schema',
+                            node: schemaExpression,
+                        })
+                    );
+                }
+            }
+        }
+    }
+
+    ts.forEachChild(input.node, (child: ts.Node): void => {
+        visitTypeSafeSerdesNode({
+            ...input,
+            node: child,
+        });
+    });
+}
+
+function getInvalidSerdesTypeDescription(input: {
+    readonly canonicalTypeName: string;
+    readonly sourceFile: ts.SourceFile;
+    readonly typeNode: ts.TypeNode;
+}): string | undefined {
+    if (ts.isParenthesizedTypeNode(input.typeNode)) {
+        return getInvalidSerdesTypeDescription({
+            ...input,
+            typeNode: input.typeNode.type,
+        });
+    }
+
+    if (ts.isUnionTypeNode(input.typeNode)) {
+        const invalidMembers: readonly string[] = input.typeNode.types.flatMap(
+            (member: ts.TypeNode): readonly string[] => {
+                if (isNullableSerdesTypeMember(member)) {
+                    return [];
+                }
+
+                const invalidMember: string | undefined = getInvalidSerdesTypeDescription({
+                    ...input,
+                    typeNode: member,
+                });
+
+                return invalidMember === undefined ? [] : [invalidMember];
+            }
+        );
+
+        return invalidMembers.length === 0
+            ? undefined
+            : input.typeNode.getText(input.sourceFile);
+    }
+
+    if (isCanonicalTypeReference(input.typeNode, input.canonicalTypeName)) {
+        return undefined;
+    }
+
+    if (input.typeNode.kind === ts.SyntaxKind.UnknownKeyword) {
+        return 'unknown';
+    }
+
+    if (input.typeNode.kind === ts.SyntaxKind.AnyKeyword) {
+        return 'any';
+    }
+
+    if (ts.isTypeLiteralNode(input.typeNode)) {
+        return 'anonymous object type';
+    }
+
+    const typeText: string = input.typeNode.getText(input.sourceFile);
+
+    if (
+        typeText === 'JsonValue' ||
+        typeText === 'Prisma.JsonValue' ||
+        typeText === 'Record<string, unknown>' ||
+        typeText === 'Readonly<Record<string, unknown>>'
+    ) {
+        return typeText;
+    }
+
+    return typeText;
+}
+
+function isNullableSerdesTypeMember(typeNode: ts.TypeNode): boolean {
+    if (typeNode.kind === ts.SyntaxKind.UndefinedKeyword) {
+        return true;
+    }
+
+    return ts.isLiteralTypeNode(typeNode) && typeNode.literal.kind === ts.SyntaxKind.NullKeyword;
+}
+
+function isCanonicalTypeReference(typeNode: ts.TypeNode, canonicalTypeName: string): boolean {
+    if (!ts.isTypeReferenceNode(typeNode)) {
+        return false;
+    }
+
+    if (ts.isIdentifier(typeNode.typeName)) {
+        return typeNode.typeName.text === canonicalTypeName;
+    }
+
+    return typeNode.typeName.right.text === canonicalTypeName;
+}
+
+function getObjectLiteralPropertyNameText(name: ts.PropertyName): string | undefined {
+    if (ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)) {
+        return name.text;
+    }
+
+    return undefined;
+}
+
+function isZodObjectShapeProperty(propertyAssignment: ts.PropertyAssignment): boolean {
+    const objectLiteral: ts.Node | undefined = propertyAssignment.parent;
+
+    if (!ts.isObjectLiteralExpression(objectLiteral)) {
+        return false;
+    }
+
+    const callExpression: ts.Node | undefined = objectLiteral.parent;
+
+    if (!ts.isCallExpression(callExpression)) {
+        return false;
+    }
+
+    const expression: ts.Expression = callExpression.expression;
+
+    if (ts.isPropertyAccessExpression(expression)) {
+        const methodName: string = expression.name.text;
+
+        return (
+            methodName === 'object' ||
+            methodName === 'strictObject' ||
+            methodName === 'extend'
+        );
+    }
+
+    return false;
+}
+
+function getInvalidSerdesSchemaDescription(input: {
+    readonly canonicalSchemaName: string;
+    readonly expression: ts.Expression;
+    readonly sourceFile: ts.SourceFile;
+}): string | undefined {
+    const expressionText: string = input.expression.getText(input.sourceFile);
+
+    if (expressionText.includes(input.canonicalSchemaName)) {
+        return undefined;
+    }
+
+    if (
+        expressionText.includes('z.unknown') ||
+        expressionText.includes('z.any') ||
+        expressionText.includes('JsonValueSchema') ||
+        expressionText.includes('Prisma.JsonValue')
+    ) {
+        return expressionText;
+    }
+
+    return expressionText;
+}
+
+function getParsedSerdesPropertyName(input: {
+    readonly callExpression: ts.CallExpression;
+    readonly propertyNames: ReadonlyMap<string, TstsTypeSafeSerdesContractConfig>;
+}): string | undefined {
+    if (getParseCallSchemaExpression(input.callExpression) === undefined) {
+        return undefined;
+    }
+
+    const firstArgument: ts.Expression | undefined = input.callExpression.arguments[0];
+
+    if (firstArgument === undefined) {
+        return undefined;
+    }
+
+    return findReferencedSerdesPropertyName({
+        node: firstArgument,
+        propertyNames: input.propertyNames,
+    });
+}
+
+function getParseCallSchemaExpression(
+    callExpression: ts.CallExpression
+): ts.Expression | undefined {
+    const expression: ts.Expression = callExpression.expression;
+
+    if (!ts.isPropertyAccessExpression(expression)) {
+        return undefined;
+    }
+
+    if (expression.name.text !== 'parse' && expression.name.text !== 'safeParse') {
+        return undefined;
+    }
+
+    return expression.expression;
+}
+
+function findReferencedSerdesPropertyName(input: {
+    readonly node: ts.Node;
+    readonly propertyNames: ReadonlyMap<string, TstsTypeSafeSerdesContractConfig>;
+}): string | undefined {
+    if (ts.isIdentifier(input.node) && input.propertyNames.has(input.node.text)) {
+        return input.node.text;
+    }
+
+    if (
+        ts.isPropertyAccessExpression(input.node) &&
+        input.propertyNames.has(input.node.name.text)
+    ) {
+        return input.node.name.text;
+    }
+
+    if (
+        ts.isElementAccessExpression(input.node) &&
+        ts.isStringLiteral(input.node.argumentExpression) &&
+        input.propertyNames.has(input.node.argumentExpression.text)
+    ) {
+        return input.node.argumentExpression.text;
+    }
+
+    let referencedPropertyName: string | undefined;
+
+    ts.forEachChild(input.node, (child: ts.Node): void => {
+        if (referencedPropertyName !== undefined) {
+            return;
+        }
+
+        referencedPropertyName = findReferencedSerdesPropertyName({
+            node: child,
+            propertyNames: input.propertyNames,
+        });
+    });
+
+    return referencedPropertyName;
+}
+
+function createTypeSafeSerdesDiagnostic(input: {
+    readonly contract: TstsTypeSafeSerdesContractConfig;
+    readonly node: ts.Node;
+    readonly observed: string;
+    readonly propertyName: string;
+    readonly ruleSubject: 'schema' | 'type';
+    readonly severity: TstsDiagnosticSeverity;
+    readonly sourceFile: ts.SourceFile;
+}): TstsDiagnostic {
+    const location: ts.LineAndCharacter = input.sourceFile.getLineAndCharacterOfPosition(
+        input.node.getStart(input.sourceFile)
+    );
+    const contractLabel: string =
+        input.contract.contractName ?? input.contract.canonicalTypeName;
+
+    return {
+        column: location.character + 1,
+        filePath: input.sourceFile.fileName,
+        line: location.line + 1,
+        message: `Persisted structured field "${input.propertyName}" for ${contractLabel} uses ${input.ruleSubject} "${formatObservedSerdesValue(input.observed)}". Expected ${input.contract.canonicalTypeName} validated by ${input.contract.canonicalSchemaName}.`,
+        ruleId: 'type-safe-serdes',
+        severity: input.severity,
+    };
+}
+
+function formatObservedSerdesValue(value: string): string {
+    return value.replace(/\s+/gu, ' ').trim();
+}
+
 function checkNoAliasing(input: {
     readonly graph: UnusedCodeGraph;
     readonly severity: TstsDiagnosticSeverity;
@@ -1364,6 +1812,11 @@ function isTstsConfig(value: unknown): value is TstsConfig {
         return false;
     }
 
+    const typeSafeSerdes: unknown = (value as { typeSafeSerdes?: unknown }).typeSafeSerdes;
+    if (typeSafeSerdes !== undefined && !isTypeSafeSerdesConfig(typeSafeSerdes)) {
+        return false;
+    }
+
     const workspaces: unknown = (value as { workspaces?: unknown }).workspaces;
     if (!Array.isArray(workspaces)) {
         return false;
@@ -1409,6 +1862,78 @@ function isUnusedCodeConfig(value: unknown): value is TstsUnusedCodeConfig {
     const severity: unknown = (value as { severity?: unknown }).severity;
 
     return severity === undefined || severity === 'error' || severity === 'warning';
+}
+
+function isTypeSafeSerdesConfig(value: unknown): value is TstsTypeSafeSerdesConfig {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+
+    const candidate: {
+        contracts?: unknown;
+        severity?: unknown;
+    } = value as {
+        contracts?: unknown;
+        severity?: unknown;
+    };
+
+    if (
+        candidate.severity !== undefined &&
+        candidate.severity !== 'error' &&
+        candidate.severity !== 'warning'
+    ) {
+        return false;
+    }
+
+    if (!Array.isArray(candidate.contracts)) {
+        return false;
+    }
+
+    return candidate.contracts.every(
+        (contract: unknown): boolean => isTypeSafeSerdesContractConfig(contract)
+    );
+}
+
+function isTypeSafeSerdesContractConfig(
+    value: unknown
+): value is TstsTypeSafeSerdesContractConfig {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+
+    const candidate: {
+        canonicalSchemaName?: unknown;
+        canonicalTypeName?: unknown;
+        contractName?: unknown;
+        propertyNames?: unknown;
+    } = value as {
+        canonicalSchemaName?: unknown;
+        canonicalTypeName?: unknown;
+        contractName?: unknown;
+        propertyNames?: unknown;
+    };
+
+    if (
+        typeof candidate.canonicalSchemaName !== 'string' ||
+        typeof candidate.canonicalTypeName !== 'string'
+    ) {
+        return false;
+    }
+
+    if (
+        candidate.contractName !== undefined &&
+        typeof candidate.contractName !== 'string'
+    ) {
+        return false;
+    }
+
+    if (!Array.isArray(candidate.propertyNames)) {
+        return false;
+    }
+
+    return candidate.propertyNames.every(
+        (propertyName: unknown): boolean => typeof propertyName === 'string'
+    );
 }
 
 function isWorkspaceConfig(value: unknown): value is TstsWorkspaceConfig {
