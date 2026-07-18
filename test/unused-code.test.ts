@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { checkProject } from '../src/index.js';
+import { stringifyJsonLosslessly } from '../src/lossless-json.js';
 import type { TstsCheckResult } from '../src/index.js';
 
 describe('unused code rule', (): void => {
@@ -85,7 +86,7 @@ async function createUnusedCodeFixture(): Promise<string> {
     await writeFile(path.join(libraryDirectory, 'tsconfig.json'), createTsconfig(['index.ts']));
     await writeFile(
         path.join(fixtureDirectory, 'tsts.json'),
-        JSON.stringify(
+        stringifyJsonLosslessly(
             {
                 workspaces: [
                     {
@@ -98,7 +99,6 @@ async function createUnusedCodeFixture(): Promise<string> {
                     },
                 ],
             },
-            null,
             2
         )
     );
@@ -107,7 +107,7 @@ async function createUnusedCodeFixture(): Promise<string> {
 }
 
 function createTsconfig(files: readonly string[]): string {
-    return JSON.stringify(
+    return stringifyJsonLosslessly(
         {
             compilerOptions: {
                 exactOptionalPropertyTypes: true,
@@ -118,7 +118,6 @@ function createTsconfig(files: readonly string[]): string {
             },
             files,
         },
-        null,
         2
     );
 }

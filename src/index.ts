@@ -3,6 +3,8 @@ import { readFile } from 'node:fs/promises';
 
 import ts from 'typescript';
 
+import { parseJsonLosslessly } from './lossless-json.js';
+
 export type TstsDiagnosticSeverity = 'error' | 'warning';
 
 export interface TstsDiagnostic {
@@ -1844,7 +1846,7 @@ function isDeclarationName(node: ts.Identifier): boolean {
 async function loadTstsConfig(configPath: string): Promise<TstsConfig> {
     const absoluteConfigPath: string = path.resolve(configPath);
     const rawText: string = await readFile(absoluteConfigPath, 'utf8');
-    const data: unknown = JSON.parse(rawText);
+    const data: unknown = parseJsonLosslessly(rawText);
 
     if (!isTstsConfig(data)) {
         throw new Error(

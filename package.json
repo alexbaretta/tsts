@@ -19,6 +19,9 @@
     "tsts": "node dist/src/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
+  "dependencies": {
+    "lossless-json": "^4.3.0"
+  },
   "devDependencies": {
     "@types/node": "25.7.0",
     "typescript": "6.0.3"

@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { checkProject } from '../src/index.js';
+import { stringifyJsonLosslessly } from '../src/lossless-json.js';
 
 function writeFixtureFile(root: string, relativePath: string, contents: string): void {
     const filePath: string = path.join(root, relativePath);
@@ -15,11 +16,15 @@ function writeFixtureFile(root: string, relativePath: string, contents: string):
 function createFixture(): string {
     const root: string = fs.mkdtempSync(path.join(os.tmpdir(), 'tsts-no-aliasing-'));
 
-    writeFixtureFile(root, 'package.json', JSON.stringify({ type: 'module' }, null, 2));
+    writeFixtureFile(
+        root,
+        'package.json',
+        stringifyJsonLosslessly({ type: 'module' }, 2)
+    );
     writeFixtureFile(
         root,
         'tsconfig.json',
-        JSON.stringify(
+        stringifyJsonLosslessly(
             {
                 compilerOptions: {
                     module: 'NodeNext',
@@ -29,14 +34,13 @@ function createFixture(): string {
                 },
                 include: ['*.ts'],
             },
-            null,
             2
         )
     );
     writeFixtureFile(
         root,
         'tsts.json',
-        JSON.stringify(
+        stringifyJsonLosslessly(
             {
                 noAliasing: {
                     enabled: true,
@@ -51,7 +55,6 @@ function createFixture(): string {
                     },
                 ],
             },
-            null,
             2
         )
     );
