@@ -1,3 +1,16 @@
+/*
+ * Copyright (c) 2026 CTO's Club LLC. All rights reserved.
+ * Author: Alex Baretta (alex@baretta.com).
+ *
+ * This file is proprietary and confidential. It is the property of CTO's Club LLC.
+ * No part of this file may be used, copied, modified, distributed, reverse
+ * engineered, disassembled, publicly displayed, or made available to third
+ * parties without a separate written license from CTO's Club LLC.
+ *
+ * No rights are granted by this notice beyond the permissions explicitly
+ * granted in the governing license.
+ */
+
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -6,6 +19,7 @@ import { describe, it } from 'node:test';
 
 import { checkProject } from '../src/index.js';
 import type { TstsCheckResult, TstsDiagnostic } from '../src/index.js';
+import { stringifyJsonLosslessly } from '../src/lossless-json.js';
 
 describe('type-safe persisted serdes rule', (): void => {
     it('accepts canonical persisted request types and schemas', async (): Promise<void> => {
@@ -222,7 +236,7 @@ async function createTypeSafeSerdesFixture(sourceText: string): Promise<string> 
     await writeFile(path.join(appDirectory, 'tsconfig.json'), createTsconfig(['index.ts']));
     await writeFile(
         path.join(fixtureDirectory, 'tsts.json'),
-        JSON.stringify(
+        stringifyJsonLosslessly(
             {
                 unusedCode: {
                     severity: 'warning',
@@ -249,7 +263,6 @@ async function createTypeSafeSerdesFixture(sourceText: string): Promise<string> 
                     },
                 ],
             },
-            null,
             2
         )
     );
@@ -258,7 +271,7 @@ async function createTypeSafeSerdesFixture(sourceText: string): Promise<string> 
 }
 
 function createTsconfig(files: readonly string[]): string {
-    return JSON.stringify(
+    return stringifyJsonLosslessly(
         {
             compilerOptions: {
                 exactOptionalPropertyTypes: true,
@@ -269,7 +282,6 @@ function createTsconfig(files: readonly string[]): string {
             },
             files,
         },
-        null,
         2
     );
 }
