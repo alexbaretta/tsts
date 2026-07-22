@@ -18,7 +18,7 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
 import { checkProject } from '../src/index.js';
-import type { TstsCheckResult, TstsDiagnostic } from '../src/index.js';
+import type { TstsCheckResult, TstsConfig, TstsDiagnostic } from '../src/index.js';
 import { stringifyJsonLosslessly } from '../src/lossless-json.js';
 
 describe('type-safe persisted serdes rule', (): void => {
@@ -234,37 +234,35 @@ async function createTypeSafeSerdesFixture(sourceText: string): Promise<string> 
     await mkdir(appDirectory);
     await writeFile(path.join(appDirectory, 'index.ts'), sourceText);
     await writeFile(path.join(appDirectory, 'tsconfig.json'), createTsconfig(['index.ts']));
-    await writeFile(
-        path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(
-            {
-                unusedCode: {
-                    severity: 'warning',
-                },
-                typeSafeSerdes: {
-                    severity: 'error',
-                    contracts: [
-                        {
-                            contractName: 'gateway lifecycle request',
-                            canonicalTypeName: 'GatewayLifecycleRequest',
-                            canonicalSchemaName: 'GatewayLifecycleRequestSchema',
-                            propertyNames: [
-                                'gateway_request',
-                                'gatewayRequest',
-                                'gatewayRequestDetails',
-                            ],
-                        },
+    const config: TstsConfig = {
+        unusedCode: {
+            severity: 'warning',
+        },
+        typeSafeSerdes: {
+            severity: 'error',
+            contracts: [
+                {
+                    contractName: 'gateway lifecycle request',
+                    canonicalTypeName: 'GatewayLifecycleRequest',
+                    canonicalSchemaName: 'GatewayLifecycleRequestSchema',
+                    propertyNames: [
+                        'gateway_request',
+                        'gatewayRequest',
+                        'gatewayRequestDetails',
                     ],
                 },
-                workspaces: [
-                    {
-                        entrypoints: ['index.ts'],
-                        projectPath: 'app/tsconfig.json',
-                    },
-                ],
+            ],
+        },
+        workspaces: [
+            {
+                entrypoints: ['index.ts'],
+                projectPath: 'app/tsconfig.json',
             },
-            2
-        )
+        ],
+    };
+    await writeFile(
+        path.join(fixtureDirectory, 'tsts.json'),
+        stringifyJsonLosslessly(config, 2)
     );
 
     return path.join(fixtureDirectory, 'tsts.json');

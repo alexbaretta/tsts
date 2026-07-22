@@ -6,6 +6,11 @@ import { describe, it } from 'node:test';
 
 import { checkProject } from '../src/index.js';
 import { stringifyJsonLosslessly } from '../src/lossless-json.js';
+import type {
+    TstsCheckResult,
+    TstsConfig,
+    TstsDiagnostic,
+} from '../src/index.js';
 
 function writeFixtureFile(root: string, relativePath: string, contents: string): void {
     const filePath: string = path.join(root, relativePath);
@@ -37,27 +42,21 @@ function createFixture(): string {
             2
         )
     );
-    writeFixtureFile(
-        root,
-        'tsts.json',
-        stringifyJsonLosslessly(
+    const config: TstsConfig = {
+        noAliasing: {
+            enabled: true,
+        },
+        unusedCode: {
+            severity: 'warning',
+        },
+        workspaces: [
             {
-                noAliasing: {
-                    enabled: true,
-                },
-                unusedCode: {
-                    severity: 'warning',
-                },
-                workspaces: [
-                    {
-                        entrypoints: ['main.ts'],
-                        projectPath: 'tsconfig.json',
-                    },
-                ],
+                entrypoints: ['main.ts'],
+                projectPath: 'tsconfig.json',
             },
-            2
-        )
-    );
+        ],
+    };
+    writeFixtureFile(root, 'tsts.json', stringifyJsonLosslessly(config, 2));
     writeFixtureFile(
         root,
         'types.ts',
@@ -94,16 +93,20 @@ function createFixture(): string {
 describe('no-aliasing', () => {
     it('reports import and export aliases when enabled', async () => {
         const root: string = createFixture();
-        const result = await checkProject({
+        const result: TstsCheckResult = await checkProject({
             configPath: path.join(root, 'tsts.json'),
         });
-        const noAliasingDiagnostics = result.diagnostics.filter(
-            (diagnostic) => diagnostic.ruleId === 'no-aliasing'
-        );
+        const noAliasingDiagnostics: readonly TstsDiagnostic[] =
+            result.diagnostics.filter(
+                (diagnostic: TstsDiagnostic): boolean =>
+                    diagnostic.ruleId === 'no-aliasing'
+            );
 
         assert.equal(noAliasingDiagnostics.length, 2);
         assert.deepEqual(
-            noAliasingDiagnostics.map((diagnostic) => diagnostic.message),
+            noAliasingDiagnostics.map((diagnostic: TstsDiagnostic): string =>
+                diagnostic.message
+            ),
             [
                 'Import alias "IpxFlowFieldBindingSource as IpxFlowFieldBindingSourceType" renames a symbol without a rule-approved reason. Use "IpxFlowFieldBindingSource" directly instead.',
                 'Export alias "usedValue as aliasedUsedValue" renames a symbol without a rule-approved reason. Use "usedValue" directly instead.',

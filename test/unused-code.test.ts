@@ -6,7 +6,7 @@ import { describe, it } from 'node:test';
 
 import { checkProject } from '../src/index.js';
 import { stringifyJsonLosslessly } from '../src/lossless-json.js';
-import type { TstsCheckResult } from '../src/index.js';
+import type { TstsCheckResult, TstsConfig } from '../src/index.js';
 
 describe('unused code rule', (): void => {
     it('reports declarations not reachable from configured entrypoints', async (): Promise<void> => {
@@ -84,23 +84,21 @@ async function createUnusedCodeFixture(): Promise<string> {
         ].join('\n')
     );
     await writeFile(path.join(libraryDirectory, 'tsconfig.json'), createTsconfig(['index.ts']));
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.ts'],
+                projectPath: 'app/tsconfig.json',
+            },
+            {
+                packageName: '@fixture/library',
+                projectPath: 'library/tsconfig.json',
+            },
+        ],
+    };
     await writeFile(
         path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(
-            {
-                workspaces: [
-                    {
-                        entrypoints: ['main.ts'],
-                        projectPath: 'app/tsconfig.json',
-                    },
-                    {
-                        packageName: '@fixture/library',
-                        projectPath: 'library/tsconfig.json',
-                    },
-                ],
-            },
-            2
-        )
+        stringifyJsonLosslessly(config, 2)
     );
 
     return path.join(fixtureDirectory, 'tsts.json');
