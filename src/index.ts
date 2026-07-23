@@ -69,6 +69,7 @@ export interface TstsCheckResult {
 
 interface DeclarationIndex {
     readonly interfaces: ReadonlyMap<string, ts.InterfaceDeclaration>;
+    readonly stringConstants: ReadonlyMap<string, string>;
     readonly typeAliases: ReadonlyMap<string, ts.TypeAliasDeclaration>;
 }
 
@@ -2658,6 +2659,7 @@ function isWorkspaceConfig(value: unknown): value is TstsWorkspaceConfig {
 
 function buildDeclarationIndex(sourceFiles: readonly ts.SourceFile[]): DeclarationIndex {
     const interfaces: Map<string, ts.InterfaceDeclaration> = new Map();
+    const stringConstants: Map<string, string> = new Map();
     const typeAliases: Map<string, ts.TypeAliasDeclaration> = new Map();
 
     for (const sourceFile of sourceFiles) {
@@ -2669,10 +2671,28 @@ function buildDeclarationIndex(sourceFiles: readonly ts.SourceFile[]): Declarati
             if (ts.isTypeAliasDeclaration(statement)) {
                 typeAliases.set(statement.name.text, statement);
             }
+
+            if (
+                ts.isVariableStatement(statement) &&
+                (statement.declarationList.flags & ts.NodeFlags.Const) !== 0
+            ) {
+                for (const declaration of statement.declarationList.declarations) {
+                    if (
+                        ts.isIdentifier(declaration.name) &&
+                        declaration.initializer !== undefined &&
+                        ts.isStringLiteral(declaration.initializer)
+                    ) {
+                        stringConstants.set(
+                            declaration.name.text,
+                            declaration.initializer.text
+                        );
+                    }
+                }
+            }
         }
     }
 
-    return { interfaces, typeAliases };
+    return { interfaces, stringConstants, typeAliases };
 }
 
 interface PublicUnionAnalysis {
@@ -2798,7 +2818,10 @@ function collectRequiredProperties(
     }
 
     if (ts.isTypeLiteralNode(input.typeNode)) {
-        return collectPropertiesFromMembers(input.typeNode.members);
+        return collectPropertiesFromMembers(
+            input.declarationIndex,
+            input.typeNode.members
+        );
     }
 
     if (ts.isIntersectionTypeNode(input.typeNode)) {
@@ -2917,6 +2940,7 @@ function collectPropertiesFromInterface(input: {
     }
 
     for (const [propertyName, property] of collectPropertiesFromMembers(
+        input.declarationIndex,
         input.interfaceDeclaration.members
     )) {
         properties.set(propertyName, property);
@@ -2925,7 +2949,10 @@ function collectPropertiesFromInterface(input: {
     return properties;
 }
 
-function collectPropertiesFromMembers(members: ts.NodeArray<ts.TypeElement>): RequiredPropertyMap {
+function collectPropertiesFromMembers(
+    declarationIndex: DeclarationIndex,
+    members: ts.NodeArray<ts.TypeElement>
+): RequiredPropertyMap {
     const properties: Map<string, RequiredProperty> = new Map();
 
     for (const member of members) {
@@ -2935,7 +2962,10 @@ function collectPropertiesFromMembers(members: ts.NodeArray<ts.TypeElement>): Re
             member.type !== undefined
         ) {
             const propertyName: string | undefined = getPropertyNameText(member.name);
-            const literalValue: string | undefined = getStringLiteralTypeValue(member.type);
+            const literalValue: string | undefined = getStringLiteralTypeValue(
+                declarationIndex,
+                member.type
+            );
 
             if (propertyName !== undefined) {
                 properties.set(propertyName, { literalValue });
@@ -2954,9 +2984,19 @@ function getPropertyNameText(name: ts.PropertyName): string | undefined {
     return undefined;
 }
 
-function getStringLiteralTypeValue(typeNode: ts.TypeNode): string | undefined {
+function getStringLiteralTypeValue(
+    declarationIndex: DeclarationIndex,
+    typeNode: ts.TypeNode
+): string | undefined {
     if (ts.isLiteralTypeNode(typeNode) && ts.isStringLiteral(typeNode.literal)) {
         return typeNode.literal.text;
+    }
+
+    if (
+        ts.isTypeQueryNode(typeNode) &&
+        ts.isIdentifier(typeNode.exprName)
+    ) {
+        return declarationIndex.stringConstants.get(typeNode.exprName.text);
     }
 
     return undefined;
@@ -3103,8 +3143,14 @@ function checkPublicUnionSwitchStatement(input: {
     const handledValues: Set<string> = new Set();
 
     for (const clause of input.switchStatement.caseBlock.clauses) {
-        if (ts.isCaseClause(clause) && ts.isStringLiteral(clause.expression)) {
-            handledValues.add(clause.expression.text);
+        if (!ts.isCaseClause(clause)) {
+            continue;
+        }
+
+        const caseType: ts.Type = input.checker.getTypeAtLocation(clause.expression);
+
+        if (caseType.isStringLiteral()) {
+            handledValues.add(caseType.value);
         }
     }
 

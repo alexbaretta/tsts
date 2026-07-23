@@ -33,6 +33,29 @@ describe('public union discriminator rule', (): void => {
     assert.deepEqual(result.diagnostics, []);
   });
 
+  it('accepts const-backed string literal discriminants', async ():
+    Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export const RawRequestKind = 'raw';
+      export const StoredRequestKind = 'stored';
+
+      export interface RawRequest {
+        readonly request_kind: typeof RawRequestKind;
+      }
+
+      export interface StoredRequest {
+        readonly request_kind: typeof StoredRequestKind;
+      }
+
+      // Discriminator: request_kind
+      export type PaymentRequest = RawRequest | StoredRequest;
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+
+    assert.deepEqual(result.diagnostics, []);
+  });
+
   it('rejects a public union with duplicate discriminator values', async (): Promise<void> => {
     const projectPath: string = await createFixtureProject(`
       export interface RawAchPaymentRequest {

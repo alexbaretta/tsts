@@ -38,6 +38,39 @@ describe('public union dispatch rule', (): void => {
     assert.deepEqual(result.diagnostics, []);
   });
 
+  it('accepts const-backed exhaustive switch dispatch', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export const RawAchPaymentRequestKind = 'raw_ach';
+      export const StoredAchPaymentRequestKind = 'stored_ach';
+
+      export interface RawAchPaymentRequest {
+        readonly request_kind: typeof RawAchPaymentRequestKind;
+      }
+
+      export interface StoredAchPaymentRequest {
+        readonly request_kind: typeof StoredAchPaymentRequestKind;
+      }
+
+      // Discriminator: request_kind
+      export type PaymentRequest =
+        | RawAchPaymentRequest
+        | StoredAchPaymentRequest;
+
+      export function handlePaymentRequest(request: PaymentRequest): string {
+        switch (request.request_kind) {
+          case RawAchPaymentRequestKind:
+            return 'raw';
+          case StoredAchPaymentRequestKind:
+            return 'stored';
+        }
+      }
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+
+    assert.deepEqual(result.diagnostics, []);
+  });
+
   it('rejects non-exhaustive switch dispatch', async (): Promise<void> => {
     const projectPath: string = await createFixtureProject(`
       export interface RawAchPaymentRequest {
