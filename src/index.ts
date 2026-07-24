@@ -32,6 +32,7 @@ export interface TstsConfig {
     readonly noAliasing?: TstsNoAliasingConfig | undefined;
     readonly typeSafeSerdes?: TstsTypeSafeSerdesConfig | undefined;
     readonly unusedCode?: TstsUnusedCodeConfig | undefined;
+    readonly versionedDataContracts?: TstsVersionedDataContractsConfig | undefined;
     readonly workspaces: readonly TstsWorkspaceConfig[];
 }
 
@@ -41,6 +42,11 @@ export interface TstsNoAliasingConfig {
 }
 
 export interface TstsUnusedCodeConfig {
+    readonly severity?: TstsDiagnosticSeverity | undefined;
+}
+
+export interface TstsVersionedDataContractsConfig {
+    readonly manifestPath: string;
     readonly severity?: TstsDiagnosticSeverity | undefined;
 }
 
@@ -130,7 +136,7 @@ export async function checkProject(input: TstsCheckProjectInput): Promise<TstsCh
         checkedFileCount += sourceFiles.length;
     }
 
-    if (input.configPath !== undefined) {
+        if (input.configPath !== undefined) {
         const unusedCodeAnalysisResult: TstsCheckResult = await checkProjectForUnusedCode({
             configPath: input.configPath,
         });
@@ -215,6 +221,16 @@ async function checkProjectForUnusedCode(input: {
                     graph,
                     config: config.typeSafeSerdes,
                 })
+            );
+        }
+
+        if (config.versionedDataContracts !== undefined) {
+            diagnostics.push(
+                ...(await checkVersionedDataContracts({
+                    config: config.versionedDataContracts,
+                    configDirectory,
+                    graph,
+                }))
             );
         }
 
@@ -1843,6 +1859,588 @@ function isDeclarationName(node: ts.Identifier): boolean {
     );
 }
 
+interface VersionedDataContractManifest {
+    readonly schemaVersion: 1;
+    readonly families: readonly VersionedDataContractFamily[];
+}
+
+interface VersionedDataContractFamily {
+    readonly id: string;
+    readonly implementation: VersionedDataContractImplementation;
+    readonly currentVersion: string;
+    readonly versions: readonly string[];
+    readonly supportedReadVersions: readonly string[];
+    readonly supportedDowngradeVersions: readonly string[];
+}
+
+interface VersionedDataContractImplementation {
+    readonly workspace: string;
+    readonly module: string;
+    readonly readerRegistryExport: string;
+    readonly downgradeRegistryExport?: string | undefined;
+}
+
+async function checkVersionedDataContracts(input: {
+    readonly config: TstsVersionedDataContractsConfig;
+    readonly configDirectory: string;
+    readonly graph: UnusedCodeGraph;
+}): Promise<TstsDiagnostic[]> {
+    const severity: TstsDiagnosticSeverity = input.config.severity ?? 'error';
+    const manifestPath: string = path.resolve(
+        input.configDirectory,
+        input.config.manifestPath
+    );
+    const manifestValue: unknown = JSON.parse(await readFile(manifestPath, 'utf8'));
+
+    if (!isVersionedDataContractManifest(manifestValue)) {
+        return [
+            {
+                filePath: manifestPath,
+                message: 'Invalid versioned data contract manifest.',
+                ruleId: 'versioned-data-contract-manifest',
+                severity,
+            },
+        ];
+    }
+
+    const diagnostics: TstsDiagnostic[] = [];
+    const familyIds: Set<string> = new Set();
+
+    for (const family of manifestValue.families) {
+        if (familyIds.has(family.id)) {
+            diagnostics.push(
+                versionedContractDiagnostic({
+                    family,
+                    manifestPath,
+                    message: `Duplicate family id "${family.id}".`,
+                    ruleId: 'versioned-data-contract-manifest',
+                    severity,
+                })
+            );
+            continue;
+        }
+        familyIds.add(family.id);
+
+        diagnostics.push(
+            ...checkVersionedDataContractFamily({
+                configDirectory: input.configDirectory,
+                family,
+                graph: input.graph,
+                manifestPath,
+                severity,
+            })
+        );
+    }
+
+    return diagnostics;
+}
+
+function checkVersionedDataContractFamily(input: {
+    readonly configDirectory: string;
+    readonly family: VersionedDataContractFamily;
+    readonly graph: UnusedCodeGraph;
+    readonly manifestPath: string;
+    readonly severity: TstsDiagnosticSeverity;
+}): TstsDiagnostic[] {
+    const diagnostics: TstsDiagnostic[] = [];
+    const knownVersions: Set<string> = new Set(input.family.versions);
+
+    if (!knownVersions.has(input.family.currentVersion)) {
+        diagnostics.push(
+            versionedContractDiagnostic({
+                family: input.family,
+                manifestPath: input.manifestPath,
+                message: `Current version "${input.family.currentVersion}" is not known.`,
+                ruleId: 'versioned-data-contract-manifest',
+                severity: input.severity,
+            })
+        );
+    }
+
+    for (const version of [
+        ...input.family.supportedReadVersions,
+        ...input.family.supportedDowngradeVersions,
+    ]) {
+        if (!knownVersions.has(version)) {
+            diagnostics.push(
+                versionedContractDiagnostic({
+                    family: input.family,
+                    manifestPath: input.manifestPath,
+                    message: `Supported version "${version}" is not known.`,
+                    ruleId: 'versioned-data-contract-manifest',
+                    severity: input.severity,
+                })
+            );
+        }
+    }
+
+    const workspace: LoadedWorkspace | undefined = input.graph.workspaces.find(
+        (candidate: LoadedWorkspace): boolean =>
+            candidate.config.name === input.family.implementation.workspace ||
+            candidate.config.packageName === input.family.implementation.workspace
+    );
+    if (workspace === undefined) {
+        diagnostics.push(
+            versionedContractDiagnostic({
+                family: input.family,
+                manifestPath: input.manifestPath,
+                message:
+                    `Workspace "${input.family.implementation.workspace}" ` +
+                    'does not exist in tsts.json.',
+                ruleId: 'versioned-data-contract-workspace',
+                severity: input.severity,
+            })
+        );
+        return diagnostics;
+    }
+
+    const modulePath: string = path.resolve(
+        input.configDirectory,
+        input.family.implementation.module
+    );
+    const sourceFile: ts.SourceFile | undefined = workspace.sourceFiles.find(
+        (candidate: ts.SourceFile): boolean => path.resolve(candidate.fileName) === modulePath
+    );
+    if (sourceFile === undefined) {
+        diagnostics.push(
+            versionedContractDiagnostic({
+                family: input.family,
+                manifestPath: input.manifestPath,
+                message: `Module "${input.family.implementation.module}" is not in the workspace.`,
+                ruleId: 'versioned-data-contract-module',
+                severity: input.severity,
+            })
+        );
+        return diagnostics;
+    }
+
+    const readerDeclaration: ts.VariableDeclaration | undefined = findExportedVariable(
+        sourceFile,
+        input.family.implementation.readerRegistryExport
+    );
+    if (readerDeclaration === undefined) {
+        diagnostics.push(
+            sourceVersionedContractDiagnostic({
+                family: input.family,
+                message:
+                    `Missing reader registry export ` +
+                    `"${input.family.implementation.readerRegistryExport}".`,
+                node: sourceFile,
+                ruleId: 'versioned-data-contract-reader-registry',
+                severity: input.severity,
+            })
+        );
+        return diagnostics;
+    }
+
+    const readerType: ts.Type = workspace.checker.getTypeAtLocation(readerDeclaration.name);
+    const variantsType: ts.Type | undefined = getPropertyType(
+        workspace.checker,
+        readerType,
+        'variants',
+        readerDeclaration
+    );
+    const writerVersion: string | undefined = getStringLiteralProperty(
+        workspace.checker,
+        readerType,
+        'writerVariant',
+        readerDeclaration
+    );
+
+    if (variantsType === undefined) {
+        diagnostics.push(
+            sourceVersionedContractDiagnostic({
+                family: input.family,
+                message: 'Reader registry has no typed "variants" property.',
+                node: readerDeclaration,
+                ruleId: 'versioned-data-contract-reader-registry',
+                severity: input.severity,
+            })
+        );
+        return diagnostics;
+    }
+
+    const implementedReadVersions: readonly string[] = workspace.checker
+        .getPropertiesOfType(variantsType)
+        .map((property: ts.Symbol): string => property.getName());
+    diagnostics.push(
+        ...compareVersionSets({
+            actual: implementedReadVersions,
+            expected: input.family.supportedReadVersions,
+            family: input.family,
+            manifestPath: input.manifestPath,
+            missingRuleId: 'versioned-data-contract-reader-missing',
+            unexpectedRuleId: 'versioned-data-contract-reader-undeclared',
+            severity: input.severity,
+        })
+    );
+
+    if (writerVersion !== input.family.currentVersion) {
+        diagnostics.push(
+            sourceVersionedContractDiagnostic({
+                family: input.family,
+                message:
+                    `Writer version is "${writerVersion ?? 'unknown'}"; expected ` +
+                    `"${input.family.currentVersion}".`,
+                node: readerDeclaration,
+                ruleId: 'versioned-data-contract-writer-version',
+                severity: input.severity,
+            })
+        );
+    }
+
+    diagnostics.push(
+        ...checkNormalizerReturnTypes({
+            checker: workspace.checker,
+            currentVersion: input.family.currentVersion,
+            family: input.family,
+            node: readerDeclaration,
+            severity: input.severity,
+            variantsType,
+        })
+    );
+
+    diagnostics.push(
+        ...checkDowngradeRegistry({
+            family: input.family,
+            manifestPath: input.manifestPath,
+            severity: input.severity,
+            sourceFile,
+            workspace,
+        })
+    );
+
+    return diagnostics;
+}
+
+function checkNormalizerReturnTypes(input: {
+    readonly checker: ts.TypeChecker;
+    readonly currentVersion: string;
+    readonly family: VersionedDataContractFamily;
+    readonly node: ts.Node;
+    readonly severity: TstsDiagnosticSeverity;
+    readonly variantsType: ts.Type;
+}): TstsDiagnostic[] {
+    const currentVariantType: ts.Type | undefined = getPropertyType(
+        input.checker,
+        input.variantsType,
+        input.currentVersion,
+        input.node
+    );
+    const currentReturnType: ts.Type | undefined =
+        currentVariantType === undefined
+            ? undefined
+            : getFunctionPropertyReturnType(
+                  input.checker,
+                  currentVariantType,
+                  'normalize',
+                  input.node
+              );
+    if (currentReturnType === undefined) {
+        return [
+            sourceVersionedContractDiagnostic({
+                family: input.family,
+                message: `Current variant "${input.currentVersion}" has no typed normalizer.`,
+                node: input.node,
+                ruleId: 'versioned-data-contract-normalizer',
+                severity: input.severity,
+            }),
+        ];
+    }
+
+    const diagnostics: TstsDiagnostic[] = [];
+    for (const version of input.family.supportedReadVersions) {
+        const variantType: ts.Type | undefined = getPropertyType(
+            input.checker,
+            input.variantsType,
+            version,
+            input.node
+        );
+        const returnType: ts.Type | undefined =
+            variantType === undefined
+                ? undefined
+                : getFunctionPropertyReturnType(
+                      input.checker,
+                      variantType,
+                      'normalize',
+                      input.node
+                  );
+        if (
+            returnType === undefined ||
+            !input.checker.isTypeAssignableTo(returnType, currentReturnType) ||
+            !input.checker.isTypeAssignableTo(currentReturnType, returnType)
+        ) {
+            diagnostics.push(
+                sourceVersionedContractDiagnostic({
+                    family: input.family,
+                    message:
+                        `Normalizer "${version}" must return the exact current ` +
+                        `representation produced by "${input.currentVersion}".`,
+                    node: input.node,
+                    ruleId: 'versioned-data-contract-normalizer-output',
+                    severity: input.severity,
+                })
+            );
+        }
+    }
+    return diagnostics;
+}
+
+function checkDowngradeRegistry(input: {
+    readonly family: VersionedDataContractFamily;
+    readonly manifestPath: string;
+    readonly severity: TstsDiagnosticSeverity;
+    readonly sourceFile: ts.SourceFile;
+    readonly workspace: LoadedWorkspace;
+}): TstsDiagnostic[] {
+    const exportName: string | undefined =
+        input.family.implementation.downgradeRegistryExport;
+    if (exportName === undefined) {
+        return input.family.supportedDowngradeVersions.length === 0
+            ? []
+            : [
+                  versionedContractDiagnostic({
+                      family: input.family,
+                      manifestPath: input.manifestPath,
+                      message: 'Required downgrade versions need a downgrade registry export.',
+                      ruleId: 'versioned-data-contract-adapter-registry',
+                      severity: input.severity,
+                  }),
+              ];
+    }
+
+    const declaration: ts.VariableDeclaration | undefined = findExportedVariable(
+        input.sourceFile,
+        exportName
+    );
+    if (declaration === undefined) {
+        return [
+            sourceVersionedContractDiagnostic({
+                family: input.family,
+                message: `Missing downgrade registry export "${exportName}".`,
+                node: input.sourceFile,
+                ruleId: 'versioned-data-contract-adapter-registry',
+                severity: input.severity,
+            }),
+        ];
+    }
+
+    const registryType: ts.Type = input.workspace.checker.getTypeAtLocation(
+        declaration.name
+    );
+    return compareVersionSets({
+        actual: input.workspace.checker
+            .getPropertiesOfType(registryType)
+            .map((property: ts.Symbol): string => property.getName()),
+        expected: input.family.supportedDowngradeVersions,
+        family: input.family,
+        manifestPath: input.manifestPath,
+        missingRuleId: 'versioned-data-contract-adapter-missing',
+        unexpectedRuleId: 'versioned-data-contract-adapter-undeclared',
+        severity: input.severity,
+    });
+}
+
+function compareVersionSets(input: {
+    readonly actual: readonly string[];
+    readonly expected: readonly string[];
+    readonly family: VersionedDataContractFamily;
+    readonly manifestPath: string;
+    readonly missingRuleId: string;
+    readonly unexpectedRuleId: string;
+    readonly severity: TstsDiagnosticSeverity;
+}): TstsDiagnostic[] {
+    const actual: Set<string> = new Set(input.actual);
+    const expected: Set<string> = new Set(input.expected);
+    return [
+        ...input.expected
+            .filter((version: string): boolean => !actual.has(version))
+            .map((version: string): TstsDiagnostic =>
+                versionedContractDiagnostic({
+                    family: input.family,
+                    manifestPath: input.manifestPath,
+                    message: `Required version "${version}" is not implemented.`,
+                    ruleId: input.missingRuleId,
+                    severity: input.severity,
+                })
+            ),
+        ...input.actual
+            .filter((version: string): boolean => !expected.has(version))
+            .map((version: string): TstsDiagnostic =>
+                versionedContractDiagnostic({
+                    family: input.family,
+                    manifestPath: input.manifestPath,
+                    message: `Implemented version "${version}" is not declared as supported.`,
+                    ruleId: input.unexpectedRuleId,
+                    severity: input.severity,
+                })
+            ),
+    ];
+}
+
+function findExportedVariable(
+    sourceFile: ts.SourceFile,
+    exportName: string
+): ts.VariableDeclaration | undefined {
+    for (const statement of sourceFile.statements) {
+        if (
+            !ts.isVariableStatement(statement) ||
+            !statement.modifiers?.some(
+                (modifier: ts.ModifierLike): boolean =>
+                    modifier.kind === ts.SyntaxKind.ExportKeyword
+            )
+        ) {
+            continue;
+        }
+        for (const declaration of statement.declarationList.declarations) {
+            if (ts.isIdentifier(declaration.name) && declaration.name.text === exportName) {
+                return declaration;
+            }
+        }
+    }
+    return undefined;
+}
+
+function getPropertyType(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    propertyName: string,
+    location: ts.Node
+): ts.Type | undefined {
+    const property: ts.Symbol | undefined = checker.getPropertyOfType(type, propertyName);
+    return property === undefined
+        ? undefined
+        : checker.getTypeOfSymbolAtLocation(property, location);
+}
+
+function getStringLiteralProperty(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    propertyName: string,
+    location: ts.Node
+): string | undefined {
+    const propertyType: ts.Type | undefined = getPropertyType(
+        checker,
+        type,
+        propertyName,
+        location
+    );
+    return propertyType?.isStringLiteral() === true ? propertyType.value : undefined;
+}
+
+function getFunctionPropertyReturnType(
+    checker: ts.TypeChecker,
+    type: ts.Type,
+    propertyName: string,
+    location: ts.Node
+): ts.Type | undefined {
+    const functionType: ts.Type | undefined = getPropertyType(
+        checker,
+        type,
+        propertyName,
+        location
+    );
+    const signature: ts.Signature | undefined = functionType?.getCallSignatures()[0];
+    return signature === undefined ? undefined : checker.getReturnTypeOfSignature(signature);
+}
+
+function sourceVersionedContractDiagnostic(input: {
+    readonly family: VersionedDataContractFamily;
+    readonly message: string;
+    readonly node: ts.Node;
+    readonly ruleId: string;
+    readonly severity: TstsDiagnosticSeverity;
+}): TstsDiagnostic {
+    const sourceFile: ts.SourceFile = input.node.getSourceFile();
+    const location: ts.LineAndCharacter = sourceFile.getLineAndCharacterOfPosition(
+        input.node.getStart(sourceFile)
+    );
+    return {
+        column: location.character + 1,
+        filePath: sourceFile.fileName,
+        line: location.line + 1,
+        message: `${input.family.id}: ${input.message}`,
+        ruleId: input.ruleId,
+        severity: input.severity,
+    };
+}
+
+function versionedContractDiagnostic(input: {
+    readonly family: VersionedDataContractFamily;
+    readonly manifestPath: string;
+    readonly message: string;
+    readonly ruleId: string;
+    readonly severity: TstsDiagnosticSeverity;
+}): TstsDiagnostic {
+    return {
+        filePath: input.manifestPath,
+        message: `${input.family.id}: ${input.message}`,
+        ruleId: input.ruleId,
+        severity: input.severity,
+    };
+}
+
+function isVersionedDataContractManifest(
+    value: unknown
+): value is VersionedDataContractManifest {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const candidate = value as {
+        schemaVersion?: unknown;
+        families?: unknown;
+    };
+    return (
+        candidate.schemaVersion === 1 &&
+        Array.isArray(candidate.families) &&
+        candidate.families.every(isVersionedDataContractFamily)
+    );
+}
+
+function isVersionedDataContractFamily(value: unknown): value is VersionedDataContractFamily {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const candidate = value as Partial<Record<keyof VersionedDataContractFamily, unknown>>;
+    return (
+        typeof candidate.id === 'string' &&
+        typeof candidate.currentVersion === 'string' &&
+        isUniqueStringArray(candidate.versions) &&
+        isUniqueStringArray(candidate.supportedReadVersions) &&
+        isUniqueStringArray(candidate.supportedDowngradeVersions) &&
+        isVersionedDataContractImplementation(candidate.implementation)
+    );
+}
+
+function isVersionedDataContractImplementation(
+    value: unknown
+): value is VersionedDataContractImplementation {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+    const candidate = value as {
+        workspace?: unknown;
+        module?: unknown;
+        readerRegistryExport?: unknown;
+        downgradeRegistryExport?: unknown;
+    };
+    return (
+        typeof candidate.workspace === 'string' &&
+        typeof candidate.module === 'string' &&
+        typeof candidate.readerRegistryExport === 'string' &&
+        (candidate.downgradeRegistryExport === undefined ||
+            typeof candidate.downgradeRegistryExport === 'string')
+    );
+}
+
+function isUniqueStringArray(value: unknown): value is readonly string[] {
+    return (
+        Array.isArray(value) &&
+        value.every((entry: unknown): boolean => typeof entry === 'string') &&
+        new Set(value).size === value.length
+    );
+}
+
 async function loadTstsConfig(configPath: string): Promise<TstsConfig> {
     const absoluteConfigPath: string = path.resolve(configPath);
     const rawText: string = await readFile(absoluteConfigPath, 'utf8');
@@ -1872,6 +2470,16 @@ function isTstsConfig(value: unknown): value is TstsConfig {
         return false;
     }
 
+    const versionedDataContracts: unknown = (
+        value as { versionedDataContracts?: unknown }
+    ).versionedDataContracts;
+    if (
+        versionedDataContracts !== undefined &&
+        !isVersionedDataContractsConfig(versionedDataContracts)
+    ) {
+        return false;
+    }
+
     const workspaces: unknown = (value as { workspaces?: unknown }).workspaces;
     if (!Array.isArray(workspaces)) {
         return false;
@@ -1883,6 +2491,27 @@ function isTstsConfig(value: unknown): value is TstsConfig {
     }
 
     return workspaces.every((entry: unknown): boolean => isWorkspaceConfig(entry));
+}
+
+function isVersionedDataContractsConfig(
+    value: unknown
+): value is TstsVersionedDataContractsConfig {
+    if (typeof value !== 'object' || value === null) {
+        return false;
+    }
+
+    const candidate = value as {
+        manifestPath?: unknown;
+        severity?: unknown;
+    };
+
+    return (
+        typeof candidate.manifestPath === 'string' &&
+        candidate.manifestPath.length > 0 &&
+        (candidate.severity === undefined ||
+            candidate.severity === 'error' ||
+            candidate.severity === 'warning')
+    );
 }
 
 function isNoAliasingConfig(value: unknown): value is TstsNoAliasingConfig {

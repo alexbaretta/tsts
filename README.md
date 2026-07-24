@@ -87,6 +87,28 @@ The config file may also enable repo-agnostic rule families:
 }
 ```
 
+Projects may enforce exact versioned reader and downgrade support through a
+separate manifest:
+
+```json
+{
+  "versionedDataContracts": {
+    "manifestPath": "versioned-data-contracts.json",
+    "severity": "error"
+  },
+  "workspaces": [
+    {
+      "name": "api-types",
+      "projectPath": "packages/api-types/tsconfig.json"
+    }
+  ]
+}
+```
+
+Each manifest family identifies an exported reader registry and declares exact
+known, readable, and downgrade version sets. TSTS reports missing and
+undeclared implementations without assuming project-specific names or paths.
+
 `noAliasing.enabled` reports named import and named export specifiers that rename
 a symbol with `as`, for example `import { Foo as Bar } from './types.js'`.
 
