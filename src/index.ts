@@ -317,11 +317,13 @@ interface DeclUsageKind {
 }
 
 interface DeclUsageEdges {
+    readonly executedFilePaths: Set<string>;
     readonly referencesByType: Set<string>;
     readonly referencesByValue: Set<string>;
 }
 
 interface FileUsageEdges {
+    readonly executedFilePaths: Set<string>;
     readonly referencesByType: Set<string>;
     readonly referencesByValue: Set<string>;
 }
@@ -361,6 +363,7 @@ async function buildUnusedCodeGraph(input: {
     const fileEdges: Map<string, FileUsageEdges> = new Map();
     const fileToDeclarationIds: Map<string, string[]> = new Map();
     const globalEdges: FileUsageEdges = {
+        executedFilePaths: new Set(),
         referencesByType: new Set(),
         referencesByValue: new Set(),
     };
@@ -563,6 +566,10 @@ function computeReachability(input: {
         for (const declarationId of fileEdges.referencesByValue) {
             queueValueDeclaration(declarationId);
         }
+
+        for (const executedFilePath of fileEdges.executedFilePaths) {
+            queueFileExecution(executedFilePath);
+        }
     };
 
     for (const declarationId of input.graph.globalEdges.referencesByType) {
@@ -606,6 +613,10 @@ function computeReachability(input: {
                 for (const referencedId of edges.referencesByValue) {
                     queueValueDeclaration(referencedId);
                 }
+
+                for (const executedFilePath of edges.executedFilePaths) {
+                    queueFileExecution(executedFilePath);
+                }
             }
         }
 
@@ -622,6 +633,10 @@ function computeReachability(input: {
 
                 for (const referencedId of edges.referencesByValue) {
                     queueValueDeclaration(referencedId);
+                }
+
+                for (const executedFilePath of edges.executedFilePaths) {
+                    queueFileExecution(executedFilePath);
                 }
             }
         }
@@ -1033,6 +1048,16 @@ function visitReferenceNode(input: {
     readonly usageEdges?: FileUsageEdges | undefined;
     readonly usageKind: UsageKind;
 }): void {
+    if (
+        ts.isCallExpression(input.node) &&
+        input.node.expression.kind === ts.SyntaxKind.ImportKeyword
+    ) {
+        addDynamicImportReferences({
+            ...input,
+            callExpression: input.node,
+        });
+    }
+
     if (ts.isIdentifier(input.node) && !isDeclarationName(input.node)) {
         const referenceKind: UsageKind = isValueReferenceInTypeContext(input.node)
             ? 'value'
@@ -1061,6 +1086,79 @@ function visitReferenceNode(input: {
             node: child,
         });
     });
+}
+
+function addDynamicImportReferences(input: {
+    readonly callExpression: ts.CallExpression;
+    readonly checker: ts.TypeChecker;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly sourceDeclId?: string | undefined;
+    readonly targetEdges?: DeclUsageEdges | undefined;
+    readonly usageEdges?: FileUsageEdges | undefined;
+}): void {
+    const moduleSpecifier: ts.Expression | undefined = input.callExpression.arguments[0];
+    if (moduleSpecifier === undefined || !ts.isStringLiteral(moduleSpecifier)) {
+        return;
+    }
+
+    const moduleSymbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(moduleSpecifier);
+    for (const declaration of moduleSymbol?.declarations ?? []) {
+        if (ts.isSourceFile(declaration)) {
+            input.targetEdges?.executedFilePaths.add(declaration.fileName);
+            input.usageEdges?.executedFilePaths.add(declaration.fileName);
+        }
+    }
+
+    const bindingPattern: ts.ObjectBindingPattern | undefined =
+        getDynamicImportObjectBindingPattern(input.callExpression);
+    if (bindingPattern === undefined) {
+        return;
+    }
+
+    const moduleType: ts.Type | undefined = input.checker.getAwaitedType(
+        input.checker.getTypeAtLocation(input.callExpression)
+    );
+    if (moduleType === undefined) {
+        return;
+    }
+
+    for (const element of bindingPattern.elements) {
+        const exportNameNode: ts.BindingName | ts.PropertyName = element.propertyName ?? element.name;
+        const exportName: string | undefined = ts.isIdentifier(exportNameNode)
+            ? exportNameNode.text
+            : ts.isStringLiteral(exportNameNode)
+              ? exportNameNode.text
+              : undefined;
+        const exportSymbol: ts.Symbol | undefined =
+            exportName === undefined ? undefined : moduleType.getProperty(exportName);
+
+        if (exportSymbol !== undefined) {
+            addSymbolReference({
+                checker: input.checker,
+                declarationBySymbol: input.declarationBySymbol,
+                importTargetsBySymbol: input.importTargetsBySymbol,
+                referenceKind: 'value',
+                sourceDeclId: input.sourceDeclId,
+                symbol: exportSymbol,
+                targetEdges: input.targetEdges,
+                usageEdges: input.usageEdges,
+            });
+        }
+    }
+}
+
+function getDynamicImportObjectBindingPattern(
+    callExpression: ts.CallExpression
+): ts.ObjectBindingPattern | undefined {
+    let parent: ts.Node = callExpression.parent;
+    while (ts.isAwaitExpression(parent) || ts.isParenthesizedExpression(parent)) {
+        parent = parent.parent;
+    }
+
+    return ts.isVariableDeclaration(parent) && ts.isObjectBindingPattern(parent.name)
+        ? parent.name
+        : undefined;
 }
 
 function addSymbolReference(input: {
@@ -1150,6 +1248,7 @@ function getDeclarationEdges(
     }
 
     const usageEdges: DeclUsageEdges = {
+        executedFilePaths: new Set(),
         referencesByType: new Set(),
         referencesByValue: new Set(),
     };
@@ -1169,6 +1268,7 @@ function getFileUsageEdges(
     }
 
     const usageEdges: FileUsageEdges = {
+        executedFilePaths: new Set(),
         referencesByType: new Set(),
         referencesByValue: new Set(),
     };

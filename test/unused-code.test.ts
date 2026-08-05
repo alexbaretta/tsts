@@ -38,6 +38,18 @@ describe('unused code rule', (): void => {
         assert.deepEqual(result.diagnostics, []);
     });
 
+    it('follows dynamically imported exports and module initialization', async (): Promise<void> => {
+        const configPath: string = await createDynamicImportFixture();
+        const result: TstsCheckResult = await checkProject({ configPath });
+
+        assert.deepEqual(
+            result.diagnostics.map((diagnostic): string => diagnostic.message),
+            [
+                'Unused value declaration "unusedRuntimeExport" is not reachable from configured entrypoints.',
+            ]
+        );
+    });
+
     it('treats global augmentation contracts as type roots', async (): Promise<void> => {
         const configPath: string = await createGlobalAugmentationFixture();
         const result: TstsCheckResult = await checkProject({ configPath });
@@ -45,6 +57,55 @@ describe('unused code rule', (): void => {
         assert.deepEqual(result.diagnostics, []);
     });
 });
+
+async function createDynamicImportFixture(): Promise<string> {
+    const fixtureDirectory: string = await mkdtemp(
+        path.join(tmpdir(), 'tsts-dynamic-import-fixture-')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'main.ts'),
+        [
+            'async function start(): Promise<void> {',
+            "  const { RuntimeService } = await import('./runtime.js');",
+            '  new RuntimeService();',
+            '}',
+            '',
+            'void start();',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'runtime.ts'),
+        [
+            'function installRuntime(): void {}',
+            '',
+            'installRuntime();',
+            '',
+            'export class RuntimeService {}',
+            '',
+            'export function unusedRuntimeExport(): void {}',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'tsconfig.json'),
+        createTsconfig(['main.ts', 'runtime.ts'])
+    );
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.ts'],
+                projectPath: 'tsconfig.json',
+            },
+        ],
+    };
+    await writeFile(
+        path.join(fixtureDirectory, 'tsts.json'),
+        stringifyJsonLosslessly(config, 2)
+    );
+
+    return path.join(fixtureDirectory, 'tsts.json');
+}
 
 async function createGlobalAugmentationFixture(): Promise<string> {
     const fixtureDirectory: string = await mkdtemp(
