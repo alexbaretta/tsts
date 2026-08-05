@@ -24,6 +24,18 @@ describe('unused code rule', (): void => {
         ]);
     });
 
+    it('follows exported variables through cross-workspace re-exports', async (): Promise<void> => {
+        const configPath: string = await createExportedVariableImportFixture();
+        const result: TstsCheckResult = await checkProject({ configPath });
+
+        assert.deepEqual(
+            result.diagnostics.map((diagnostic): string => diagnostic.message),
+            [
+                'Unused value declaration "unusedLibraryConfig" is not reachable from configured entrypoints.',
+            ]
+        );
+    });
+
     it('follows value and type declarations through local star re-exports', async (): Promise<void> => {
         const configPath: string = await createLocalStarReExportFixture();
         const result: TstsCheckResult = await checkProject({ configPath });
@@ -70,6 +82,61 @@ describe('unused code rule', (): void => {
     });
 });
 
+async function createExportedVariableImportFixture(): Promise<string> {
+    const fixtureDirectory: string = await mkdtemp(
+        path.join(tmpdir(), 'tsts-exported-variable-import-fixture-')
+    );
+    const appDirectory: string = path.join(fixtureDirectory, 'app');
+    const facadeDirectory: string = path.join(fixtureDirectory, 'facade');
+    const libraryDirectory: string = path.join(fixtureDirectory, 'library');
+    await mkdir(appDirectory);
+    await mkdir(facadeDirectory);
+    await mkdir(libraryDirectory);
+    await writeFile(
+        path.join(appDirectory, 'main.ts'),
+        [
+            "import { libraryConfig } from '@fixture/facade';",
+            '',
+            'console.log(libraryConfig);',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(libraryDirectory, 'index.ts'),
+        [
+            "export const libraryConfig = 'reachable';",
+            "export const unusedLibraryConfig = 'unreachable';",
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(facadeDirectory, 'index.ts'),
+        "export { libraryConfig } from '@fixture/library';\n"
+    );
+    await writeFile(path.join(appDirectory, 'tsconfig.json'), createTsconfig(['main.ts']));
+    await writeFile(path.join(facadeDirectory, 'tsconfig.json'), createTsconfig(['index.ts']));
+    await writeFile(path.join(libraryDirectory, 'tsconfig.json'), createTsconfig(['index.ts']));
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.ts'],
+                projectPath: 'app/tsconfig.json',
+            },
+            {
+                packageName: '@fixture/facade',
+                projectPath: 'facade/tsconfig.json',
+            },
+            {
+                packageName: '@fixture/library',
+                projectPath: 'library/tsconfig.json',
+            },
+        ],
+    };
+    await writeFile(path.join(fixtureDirectory, 'tsts.json'), stringifyJsonLosslessly(config, 2));
+
+    return path.join(fixtureDirectory, 'tsts.json');
+}
+
 async function createDynamicImportFixture(): Promise<string> {
     const fixtureDirectory: string = await mkdtemp(
         path.join(tmpdir(), 'tsts-dynamic-import-fixture-')
@@ -111,10 +178,7 @@ async function createDynamicImportFixture(): Promise<string> {
             },
         ],
     };
-    await writeFile(
-        path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(config, 2)
-    );
+    await writeFile(path.join(fixtureDirectory, 'tsts.json'), stringifyJsonLosslessly(config, 2));
 
     return path.join(fixtureDirectory, 'tsts.json');
 }
@@ -133,10 +197,7 @@ async function createShorthandPropertyFixture(): Promise<string> {
             '',
         ].join('\n')
     );
-    await writeFile(
-        path.join(fixtureDirectory, 'tsconfig.json'),
-        createTsconfig(['main.ts'])
-    );
+    await writeFile(path.join(fixtureDirectory, 'tsconfig.json'), createTsconfig(['main.ts']));
     const config: TstsConfig = {
         workspaces: [
             {
@@ -145,10 +206,7 @@ async function createShorthandPropertyFixture(): Promise<string> {
             },
         ],
     };
-    await writeFile(
-        path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(config, 2)
-    );
+    await writeFile(path.join(fixtureDirectory, 'tsts.json'), stringifyJsonLosslessly(config, 2));
 
     return path.join(fixtureDirectory, 'tsts.json');
 }
@@ -185,10 +243,7 @@ async function createGlobalAugmentationFixture(): Promise<string> {
             },
         ],
     };
-    await writeFile(
-        path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(config, 2)
-    );
+    await writeFile(path.join(fixtureDirectory, 'tsts.json'), stringifyJsonLosslessly(config, 2));
 
     return path.join(fixtureDirectory, 'tsts.json');
 }
@@ -199,9 +254,7 @@ async function createImportedModuleInitializationFixture(): Promise<string> {
     );
     await writeFile(
         path.join(fixtureDirectory, 'main.ts'),
-        ["import { runtimeValue } from './runtime.js';", '', 'void runtimeValue;', ''].join(
-            '\n'
-        )
+        ["import { runtimeValue } from './runtime.js';", '', 'void runtimeValue;', ''].join('\n')
     );
     await writeFile(
         path.join(fixtureDirectory, 'runtime.ts'),
@@ -236,10 +289,7 @@ async function createImportedModuleInitializationFixture(): Promise<string> {
             },
         ],
     };
-    await writeFile(
-        path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(config, 2)
-    );
+    await writeFile(path.join(fixtureDirectory, 'tsts.json'), stringifyJsonLosslessly(config, 2));
 
     return path.join(fixtureDirectory, 'tsts.json');
 }
@@ -250,13 +300,9 @@ async function createLocalStarReExportFixture(): Promise<string> {
     );
     await writeFile(
         path.join(fixtureDirectory, 'main.tsx'),
-        [
-            "import App from './app';",
-            '',
-            'const rendered = <App />;',
-            'void rendered;',
-            '',
-        ].join('\n')
+        ["import App from './app';", '', 'const rendered = <App />;', 'void rendered;', ''].join(
+            '\n'
+        )
     );
     await writeFile(
         path.join(fixtureDirectory, 'app.ts'),
@@ -304,10 +350,7 @@ async function createLocalStarReExportFixture(): Promise<string> {
             },
         ],
     };
-    await writeFile(
-        path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(config, 2)
-    );
+    await writeFile(path.join(fixtureDirectory, 'tsts.json'), stringifyJsonLosslessly(config, 2));
 
     return path.join(fixtureDirectory, 'tsts.json');
 }
@@ -383,10 +426,7 @@ async function createUnusedCodeFixture(): Promise<string> {
             },
         ],
     };
-    await writeFile(
-        path.join(fixtureDirectory, 'tsts.json'),
-        stringifyJsonLosslessly(config, 2)
-    );
+    await writeFile(path.join(fixtureDirectory, 'tsts.json'), stringifyJsonLosslessly(config, 2));
 
     return path.join(fixtureDirectory, 'tsts.json');
 }

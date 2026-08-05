@@ -137,7 +137,7 @@ export async function checkProject(input: TstsCheckProjectInput): Promise<TstsCh
         checkedFileCount += sourceFiles.length;
     }
 
-        if (input.configPath !== undefined) {
+    if (input.configPath !== undefined) {
         const unusedCodeAnalysisResult: TstsCheckResult = await checkProjectForUnusedCode({
             configPath: input.configPath,
         });
@@ -450,6 +450,21 @@ async function buildUnusedCodeGraph(input: {
             });
         }
     }
+
+    let addedCrossWorkspaceExport: boolean;
+    do {
+        addedCrossWorkspaceExport = false;
+        for (const workspace of workspaces) {
+            for (const sourceFile of workspace.sourceFiles) {
+                addedCrossWorkspaceExport =
+                    indexCrossWorkspaceExports({
+                        sourceFile,
+                        workspace,
+                        workspaceByPackageName,
+                    }) || addedCrossWorkspaceExport;
+            }
+        }
+    } while (addedCrossWorkspaceExport);
 
     for (const workspace of workspaces) {
         for (const sourceFile of workspace.sourceFiles) {
@@ -803,11 +818,10 @@ function addTopLevelDeclaration(input: {
         });
     }
 
-    const declarationTargets: ImportedSymbolTargets =
-        input.declarationBySymbol.get(symbol) ?? {
-            referencesByType: new Set(),
-            referencesByValue: new Set(),
-        };
+    const declarationTargets: ImportedSymbolTargets = input.declarationBySymbol.get(symbol) ?? {
+        referencesByType: new Set(),
+        referencesByValue: new Set(),
+    };
     if (input.declarationKind.type) {
         declarationTargets.referencesByType.add(declarationId);
     }
@@ -915,6 +929,111 @@ function addWorkspaceExport(input: {
             input.declaration.declarationId
         );
     }
+}
+
+function indexCrossWorkspaceExports(input: {
+    readonly sourceFile: ts.SourceFile;
+    readonly workspace: LoadedWorkspace;
+    readonly workspaceByPackageName: Map<string, LoadedWorkspace>;
+}): boolean {
+    let addedExport = false;
+
+    for (const statement of input.sourceFile.statements) {
+        if (
+            !ts.isExportDeclaration(statement) ||
+            statement.moduleSpecifier === undefined ||
+            !ts.isStringLiteral(statement.moduleSpecifier)
+        ) {
+            continue;
+        }
+
+        const targetWorkspace = resolveWorkspaceImport({
+            moduleName: statement.moduleSpecifier.text,
+            workspaceByPackageName: input.workspaceByPackageName,
+        });
+        if (targetWorkspace === undefined || targetWorkspace === input.workspace) {
+            continue;
+        }
+
+        if (statement.exportClause === undefined) {
+            for (const [name, declarationIds] of targetWorkspace.exportedTypeDeclarationIdsByName) {
+                addedExport =
+                    addWorkspaceExportTargets({
+                        declarationIds,
+                        exportName: name,
+                        exportedDeclarationIds: input.workspace.exportedTypeDeclarationIds,
+                        exportedDeclarationIdsByName:
+                            input.workspace.exportedTypeDeclarationIdsByName,
+                    }) || addedExport;
+            }
+            if (!statement.isTypeOnly) {
+                for (const [
+                    name,
+                    declarationIds,
+                ] of targetWorkspace.exportedValueDeclarationIdsByName) {
+                    addedExport =
+                        addWorkspaceExportTargets({
+                            declarationIds,
+                            exportName: name,
+                            exportedDeclarationIds: input.workspace.exportedValueDeclarationIds,
+                            exportedDeclarationIdsByName:
+                                input.workspace.exportedValueDeclarationIdsByName,
+                        }) || addedExport;
+                }
+            }
+            continue;
+        }
+
+        if (!ts.isNamedExports(statement.exportClause)) {
+            continue;
+        }
+
+        for (const specifier of statement.exportClause.elements) {
+            const sourceName = specifier.propertyName?.text ?? specifier.name.text;
+            const exportName = specifier.name.text;
+            addedExport =
+                addWorkspaceExportTargets({
+                    declarationIds:
+                        targetWorkspace.exportedTypeDeclarationIdsByName.get(sourceName) ?? [],
+                    exportName,
+                    exportedDeclarationIds: input.workspace.exportedTypeDeclarationIds,
+                    exportedDeclarationIdsByName: input.workspace.exportedTypeDeclarationIdsByName,
+                }) || addedExport;
+            if (!statement.isTypeOnly && !specifier.isTypeOnly) {
+                addedExport =
+                    addWorkspaceExportTargets({
+                        declarationIds:
+                            targetWorkspace.exportedValueDeclarationIdsByName.get(sourceName) ?? [],
+                        exportName,
+                        exportedDeclarationIds: input.workspace.exportedValueDeclarationIds,
+                        exportedDeclarationIdsByName:
+                            input.workspace.exportedValueDeclarationIdsByName,
+                    }) || addedExport;
+            }
+        }
+    }
+
+    return addedExport;
+}
+
+function addWorkspaceExportTargets(input: {
+    readonly declarationIds: Iterable<string>;
+    readonly exportName: string;
+    readonly exportedDeclarationIds: Set<string>;
+    readonly exportedDeclarationIdsByName: Map<string, Set<string>>;
+}): boolean {
+    let addedExport = false;
+    for (const declarationId of input.declarationIds) {
+        addedExport =
+            !input.exportedDeclarationIds.has(declarationId) ||
+            !input.exportedDeclarationIdsByName
+                .get(input.exportName)
+                ?.has(declarationId) ||
+            addedExport;
+        input.exportedDeclarationIds.add(declarationId);
+        addNamedExport(input.exportedDeclarationIdsByName, input.exportName, declarationId);
+    }
+    return addedExport;
 }
 
 function addNamedExport(
@@ -1128,7 +1247,8 @@ function addDynamicImportReferences(input: {
     }
 
     for (const element of bindingPattern.elements) {
-        const exportNameNode: ts.BindingName | ts.PropertyName = element.propertyName ?? element.name;
+        const exportNameNode: ts.BindingName | ts.PropertyName =
+            element.propertyName ?? element.name;
         const exportName: string | undefined = ts.isIdentifier(exportNameNode)
             ? exportNameNode.text
             : ts.isStringLiteral(exportNameNode)
@@ -1454,9 +1574,7 @@ function visitTypeSafeSerdesNode(input: {
     ) {
         const propertyName: string | undefined = getPropertyNameText(input.node.name);
         const contract: TstsTypeSafeSerdesContractConfig | undefined =
-            propertyName === undefined
-                ? undefined
-                : input.contractByPropertyName.get(propertyName);
+            propertyName === undefined ? undefined : input.contractByPropertyName.get(propertyName);
 
         if (propertyName !== undefined && contract !== undefined) {
             if (isWithinCanonicalSerdesDefinition(input.node, contract)) {
@@ -1518,13 +1636,9 @@ function visitTypeSafeSerdesNode(input: {
     }
 
     if (ts.isPropertyAssignment(input.node) && isZodObjectShapeProperty(input.node)) {
-        const propertyName: string | undefined = getObjectLiteralPropertyNameText(
-            input.node.name
-        );
+        const propertyName: string | undefined = getObjectLiteralPropertyNameText(input.node.name);
         const contract: TstsTypeSafeSerdesContractConfig | undefined =
-            propertyName === undefined
-                ? undefined
-                : input.contractByPropertyName.get(propertyName);
+            propertyName === undefined ? undefined : input.contractByPropertyName.get(propertyName);
 
         if (propertyName !== undefined && contract !== undefined) {
             if (isWithinCanonicalSerdesDefinition(input.node, contract)) {
@@ -1628,9 +1742,7 @@ function getInvalidSerdesTypeDescription(input: {
             }
         );
 
-        return invalidMembers.length === 0
-            ? undefined
-            : input.typeNode.getText(input.sourceFile);
+        return invalidMembers.length === 0 ? undefined : input.typeNode.getText(input.sourceFile);
     }
 
     if (isCanonicalTypeReference(input.typeNode, input.canonicalTypeName)) {
@@ -1754,11 +1866,7 @@ function isZodObjectShapeProperty(propertyAssignment: ts.PropertyAssignment): bo
     if (ts.isPropertyAccessExpression(expression)) {
         const methodName: string = expression.name.text;
 
-        return (
-            methodName === 'object' ||
-            methodName === 'strictObject' ||
-            methodName === 'extend'
-        );
+        return methodName === 'object' || methodName === 'strictObject' || methodName === 'extend';
     }
 
     return false;
@@ -1874,8 +1982,7 @@ function createTypeSafeSerdesDiagnostic(input: {
     const location: ts.LineAndCharacter = input.sourceFile.getLineAndCharacterOfPosition(
         input.node.getStart(input.sourceFile)
     );
-    const contractLabel: string =
-        input.contract.contractName ?? input.contract.canonicalTypeName;
+    const contractLabel: string = input.contract.contractName ?? input.contract.canonicalTypeName;
 
     return {
         column: location.character + 1,
@@ -2100,10 +2207,7 @@ async function checkVersionedDataContracts(input: {
     readonly graph: UnusedCodeGraph;
 }): Promise<TstsDiagnostic[]> {
     const severity: TstsDiagnosticSeverity = input.config.severity ?? 'error';
-    const manifestPath: string = path.resolve(
-        input.configDirectory,
-        input.config.manifestPath
-    );
+    const manifestPath: string = path.resolve(input.configDirectory, input.config.manifestPath);
     const manifestValue: unknown = JSON.parse(await readFile(manifestPath, 'utf8'));
 
     if (!isVersionedDataContractManifest(manifestValue)) {
@@ -2407,8 +2511,7 @@ function checkDowngradeRegistry(input: {
     readonly sourceFile: ts.SourceFile;
     readonly workspace: LoadedWorkspace;
 }): TstsDiagnostic[] {
-    const exportName: string | undefined =
-        input.family.implementation.downgradeRegistryExport;
+    const exportName: string | undefined = input.family.implementation.downgradeRegistryExport;
     if (exportName === undefined) {
         return input.family.supportedDowngradeVersions.length === 0
             ? []
@@ -2439,9 +2542,7 @@ function checkDowngradeRegistry(input: {
         ];
     }
 
-    const registryType: ts.Type = input.workspace.checker.getTypeAtLocation(
-        declaration.name
-    );
+    const registryType: ts.Type = input.workspace.checker.getTypeAtLocation(declaration.name);
     return compareVersionSets({
         actual: input.workspace.checker
             .getPropertiesOfType(registryType)
@@ -2469,25 +2570,27 @@ function compareVersionSets(input: {
     return [
         ...input.expected
             .filter((version: string): boolean => !actual.has(version))
-            .map((version: string): TstsDiagnostic =>
-                versionedContractDiagnostic({
-                    family: input.family,
-                    manifestPath: input.manifestPath,
-                    message: `Required version "${version}" is not implemented.`,
-                    ruleId: input.missingRuleId,
-                    severity: input.severity,
-                })
+            .map(
+                (version: string): TstsDiagnostic =>
+                    versionedContractDiagnostic({
+                        family: input.family,
+                        manifestPath: input.manifestPath,
+                        message: `Required version "${version}" is not implemented.`,
+                        ruleId: input.missingRuleId,
+                        severity: input.severity,
+                    })
             ),
         ...input.actual
             .filter((version: string): boolean => !expected.has(version))
-            .map((version: string): TstsDiagnostic =>
-                versionedContractDiagnostic({
-                    family: input.family,
-                    manifestPath: input.manifestPath,
-                    message: `Implemented version "${version}" is not declared as supported.`,
-                    ruleId: input.unexpectedRuleId,
-                    severity: input.severity,
-                })
+            .map(
+                (version: string): TstsDiagnostic =>
+                    versionedContractDiagnostic({
+                        family: input.family,
+                        manifestPath: input.manifestPath,
+                        message: `Implemented version "${version}" is not declared as supported.`,
+                        ruleId: input.unexpectedRuleId,
+                        severity: input.severity,
+                    })
             ),
     ];
 }
@@ -2594,9 +2697,7 @@ function versionedContractDiagnostic(input: {
     };
 }
 
-function isVersionedDataContractManifest(
-    value: unknown
-): value is VersionedDataContractManifest {
+function isVersionedDataContractManifest(value: unknown): value is VersionedDataContractManifest {
     if (typeof value !== 'object' || value === null) {
         return false;
     }
@@ -2684,9 +2785,8 @@ function isTstsConfig(value: unknown): value is TstsConfig {
         return false;
     }
 
-    const versionedDataContracts: unknown = (
-        value as { versionedDataContracts?: unknown }
-    ).versionedDataContracts;
+    const versionedDataContracts: unknown = (value as { versionedDataContracts?: unknown })
+        .versionedDataContracts;
     if (
         versionedDataContracts !== undefined &&
         !isVersionedDataContractsConfig(versionedDataContracts)
@@ -2707,9 +2807,7 @@ function isTstsConfig(value: unknown): value is TstsConfig {
     return workspaces.every((entry: unknown): boolean => isWorkspaceConfig(entry));
 }
 
-function isVersionedDataContractsConfig(
-    value: unknown
-): value is TstsVersionedDataContractsConfig {
+function isVersionedDataContractsConfig(value: unknown): value is TstsVersionedDataContractsConfig {
     if (typeof value !== 'object' || value === null) {
         return false;
     }
@@ -2787,14 +2885,12 @@ function isTypeSafeSerdesConfig(value: unknown): value is TstsTypeSafeSerdesConf
         return false;
     }
 
-    return candidate.contracts.every(
-        (contract: unknown): boolean => isTypeSafeSerdesContractConfig(contract)
+    return candidate.contracts.every((contract: unknown): boolean =>
+        isTypeSafeSerdesContractConfig(contract)
     );
 }
 
-function isTypeSafeSerdesContractConfig(
-    value: unknown
-): value is TstsTypeSafeSerdesContractConfig {
+function isTypeSafeSerdesContractConfig(value: unknown): value is TstsTypeSafeSerdesContractConfig {
     if (typeof value !== 'object' || value === null) {
         return false;
     }
@@ -2818,10 +2914,7 @@ function isTypeSafeSerdesContractConfig(
         return false;
     }
 
-    if (
-        candidate.contractName !== undefined &&
-        typeof candidate.contractName !== 'string'
-    ) {
+    if (candidate.contractName !== undefined && typeof candidate.contractName !== 'string') {
         return false;
     }
 
@@ -2895,10 +2988,7 @@ function buildDeclarationIndex(sourceFiles: readonly ts.SourceFile[]): Declarati
                         declaration.initializer !== undefined &&
                         ts.isStringLiteral(declaration.initializer)
                     ) {
-                        stringConstants.set(
-                            declaration.name.text,
-                            declaration.initializer.text
-                        );
+                        stringConstants.set(declaration.name.text, declaration.initializer.text);
                     }
                 }
             }
@@ -3031,10 +3121,7 @@ function collectRequiredProperties(
     }
 
     if (ts.isTypeLiteralNode(input.typeNode)) {
-        return collectPropertiesFromMembers(
-            input.declarationIndex,
-            input.typeNode.members
-        );
+        return collectPropertiesFromMembers(input.declarationIndex, input.typeNode.members);
     }
 
     if (ts.isIntersectionTypeNode(input.typeNode)) {
@@ -3205,10 +3292,7 @@ function getStringLiteralTypeValue(
         return typeNode.literal.text;
     }
 
-    if (
-        ts.isTypeQueryNode(typeNode) &&
-        ts.isIdentifier(typeNode.exprName)
-    ) {
+    if (ts.isTypeQueryNode(typeNode) && ts.isIdentifier(typeNode.exprName)) {
         return declarationIndex.stringConstants.get(typeNode.exprName.text);
     }
 
@@ -3522,8 +3606,12 @@ function formatDiscriminatorFailureMessage(input: {
 }
 
 function isExportedDeclaration(node: ts.Node): boolean {
-    const modifiers: readonly ts.ModifierLike[] | undefined = ts.canHaveModifiers(node)
-        ? ts.getModifiers(node)
+    const declarationNode: ts.Node =
+        ts.isVariableDeclaration(node) && ts.isVariableStatement(node.parent.parent)
+            ? node.parent.parent
+            : node;
+    const modifiers: readonly ts.ModifierLike[] | undefined = ts.canHaveModifiers(declarationNode)
+        ? ts.getModifiers(declarationNode)
         : undefined;
 
     return (
