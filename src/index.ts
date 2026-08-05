@@ -1064,7 +1064,11 @@ function visitReferenceNode(input: {
             : isTypeContext(input.node)
               ? 'type'
               : input.usageKind;
-        const symbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(input.node);
+        const symbol: ts.Symbol | undefined =
+            ts.isShorthandPropertyAssignment(input.node.parent) &&
+            input.node.parent.name === input.node
+                ? input.checker.getShorthandAssignmentValueSymbol(input.node.parent)
+                : input.checker.getSymbolAtLocation(input.node);
 
         if (symbol !== undefined) {
             addSymbolReference({

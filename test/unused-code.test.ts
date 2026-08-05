@@ -50,6 +50,18 @@ describe('unused code rule', (): void => {
         );
     });
 
+    it('follows shorthand property value references', async (): Promise<void> => {
+        const configPath: string = await createShorthandPropertyFixture();
+        const result: TstsCheckResult = await checkProject({ configPath });
+
+        assert.deepEqual(
+            result.diagnostics.map((diagnostic): string => diagnostic.message),
+            [
+                'Unused value declaration "unusedConfig" is not reachable from configured entrypoints.',
+            ]
+        );
+    });
+
     it('treats global augmentation contracts as type roots', async (): Promise<void> => {
         const configPath: string = await createGlobalAugmentationFixture();
         const result: TstsCheckResult = await checkProject({ configPath });
@@ -90,6 +102,40 @@ async function createDynamicImportFixture(): Promise<string> {
     await writeFile(
         path.join(fixtureDirectory, 'tsconfig.json'),
         createTsconfig(['main.ts', 'runtime.ts'])
+    );
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.ts'],
+                projectPath: 'tsconfig.json',
+            },
+        ],
+    };
+    await writeFile(
+        path.join(fixtureDirectory, 'tsts.json'),
+        stringifyJsonLosslessly(config, 2)
+    );
+
+    return path.join(fixtureDirectory, 'tsts.json');
+}
+
+async function createShorthandPropertyFixture(): Promise<string> {
+    const fixtureDirectory: string = await mkdtemp(
+        path.join(tmpdir(), 'tsts-shorthand-property-fixture-')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'main.ts'),
+        [
+            "const config = 'reachable';",
+            "const unusedConfig = 'unreachable';",
+            'function consume(_input: { config: string }): void {}',
+            'consume({ config });',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'tsconfig.json'),
+        createTsconfig(['main.ts'])
     );
     const config: TstsConfig = {
         workspaces: [
