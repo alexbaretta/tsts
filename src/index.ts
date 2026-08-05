@@ -403,9 +403,13 @@ async function buildUnusedCodeGraph(input: {
             parsedCommandLine.options
         );
         const checker: ts.TypeChecker = program.getTypeChecker();
+        const projectFilePaths: ReadonlySet<string> = new Set(parsedCommandLine.fileNames);
         const workspaceSourceFiles: ts.SourceFile[] = program
             .getSourceFiles()
-            .filter((sourceFile: ts.SourceFile): boolean => !sourceFile.isDeclarationFile);
+            .filter(
+                (sourceFile: ts.SourceFile): boolean =>
+                    !sourceFile.isDeclarationFile || projectFilePaths.has(sourceFile.fileName)
+            );
         const workspace: LoadedWorkspace = {
             checker,
             config: workspaceConfig,
@@ -2144,6 +2148,15 @@ function isValueReferenceInTypeContext(node: ts.Node): boolean {
     let current: ts.Node | undefined = node.parent;
 
     while (current !== undefined) {
+        if (
+            ts.isExpressionWithTypeArguments(current) &&
+            isClassExtendsClause(current.parent) &&
+            node.getStart() >= current.expression.getStart() &&
+            node.getEnd() <= current.expression.getEnd()
+        ) {
+            return true;
+        }
+
         if (ts.isTypeQueryNode(current) || ts.isComputedPropertyName(current)) {
             return true;
         }
@@ -2156,6 +2169,14 @@ function isValueReferenceInTypeContext(node: ts.Node): boolean {
     }
 
     return false;
+}
+
+function isClassExtendsClause(node: ts.Node): node is ts.HeritageClause {
+    if (!ts.isHeritageClause(node) || node.token !== ts.SyntaxKind.ExtendsKeyword) {
+        return false;
+    }
+
+    return ts.isClassDeclaration(node.parent) || ts.isClassExpression(node.parent);
 }
 
 function isDeclarationName(node: ts.Identifier): boolean {

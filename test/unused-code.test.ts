@@ -36,6 +36,19 @@ describe('unused code rule', (): void => {
         );
     });
 
+    it('treats class extends expressions as value references', async (): Promise<void> => {
+        const configPath: string = await createClassExtendsFixture();
+        const result: TstsCheckResult = await checkProject({ configPath });
+
+        assert.deepEqual(
+            result.diagnostics.map((diagnostic): string => diagnostic.message),
+            [
+                'Unused type declaration "UnusedBase" is not reachable from configured entrypoints.',
+                'Unused value declaration "UnusedBase" is not reachable from configured entrypoints.',
+            ]
+        );
+    });
+
     it('follows value and type declarations through local star re-exports', async (): Promise<void> => {
         const configPath: string = await createLocalStarReExportFixture();
         const result: TstsCheckResult = await checkProject({ configPath });
@@ -81,6 +94,41 @@ describe('unused code rule', (): void => {
         assert.deepEqual(result.diagnostics, []);
     });
 });
+
+async function createClassExtendsFixture(): Promise<string> {
+    const fixtureDirectory: string = await mkdtemp(
+        path.join(tmpdir(), 'tsts-class-extends-fixture-')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'main.ts'),
+        [
+            'class Base {}',
+            'class App extends Base {}',
+            'class UnusedBase {}',
+            '',
+            'void App;',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'tsconfig.json'),
+        createTsconfig(['main.ts'])
+    );
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.ts'],
+                projectPath: 'tsconfig.json',
+            },
+        ],
+    };
+    await writeFile(
+        path.join(fixtureDirectory, 'tsts.json'),
+        stringifyJsonLosslessly(config, 2)
+    );
+
+    return path.join(fixtureDirectory, 'tsts.json');
+}
 
 async function createExportedVariableImportFixture(): Promise<string> {
     const fixtureDirectory: string = await mkdtemp(
@@ -217,11 +265,18 @@ async function createGlobalAugmentationFixture(): Promise<string> {
     );
     await writeFile(path.join(fixtureDirectory, 'main.ts'), 'export {};\n');
     await writeFile(
-        path.join(fixtureDirectory, 'globals.ts'),
+        path.join(fixtureDirectory, 'window-contract.ts'),
         [
-            'interface RuntimeBridge {',
+            'export interface RuntimeBridge {',
             '  readonly ready: boolean;',
             '}',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'globals.d.ts'),
+        [
+            "import type { RuntimeBridge } from './window-contract.js';",
             '',
             'declare global {',
             '  var runtimeBridge: RuntimeBridge;',
@@ -233,7 +288,7 @@ async function createGlobalAugmentationFixture(): Promise<string> {
     );
     await writeFile(
         path.join(fixtureDirectory, 'tsconfig.json'),
-        createTsconfig(['main.ts', 'globals.ts'])
+        createTsconfig(['main.ts', 'globals.d.ts', 'window-contract.ts'])
     );
     const config: TstsConfig = {
         workspaces: [
