@@ -23,7 +23,187 @@ describe('unused code rule', (): void => {
             'unused-value:Unused value declaration "unusedLibraryValue" is not reachable from configured entrypoints.',
         ]);
     });
+
+    it('follows value and type declarations through local star re-exports', async (): Promise<void> => {
+        const configPath: string = await createLocalStarReExportFixture();
+        const result: TstsCheckResult = await checkProject({ configPath });
+
+        assert.deepEqual(result.diagnostics, []);
+    });
+
+    it('follows imported module initialization', async (): Promise<void> => {
+        const configPath: string = await createImportedModuleInitializationFixture();
+        const result: TstsCheckResult = await checkProject({ configPath });
+
+        assert.deepEqual(result.diagnostics, []);
+    });
+
+    it('treats global augmentation contracts as type roots', async (): Promise<void> => {
+        const configPath: string = await createGlobalAugmentationFixture();
+        const result: TstsCheckResult = await checkProject({ configPath });
+
+        assert.deepEqual(result.diagnostics, []);
+    });
 });
+
+async function createGlobalAugmentationFixture(): Promise<string> {
+    const fixtureDirectory: string = await mkdtemp(
+        path.join(tmpdir(), 'tsts-global-augmentation-fixture-')
+    );
+    await writeFile(path.join(fixtureDirectory, 'main.ts'), 'export {};\n');
+    await writeFile(
+        path.join(fixtureDirectory, 'globals.ts'),
+        [
+            'interface RuntimeBridge {',
+            '  readonly ready: boolean;',
+            '}',
+            '',
+            'declare global {',
+            '  var runtimeBridge: RuntimeBridge;',
+            '}',
+            '',
+            'export {};',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'tsconfig.json'),
+        createTsconfig(['main.ts', 'globals.ts'])
+    );
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.ts'],
+                projectPath: 'tsconfig.json',
+            },
+        ],
+    };
+    await writeFile(
+        path.join(fixtureDirectory, 'tsts.json'),
+        stringifyJsonLosslessly(config, 2)
+    );
+
+    return path.join(fixtureDirectory, 'tsts.json');
+}
+
+async function createImportedModuleInitializationFixture(): Promise<string> {
+    const fixtureDirectory: string = await mkdtemp(
+        path.join(tmpdir(), 'tsts-module-initialization-fixture-')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'main.ts'),
+        ["import { runtimeValue } from './runtime.js';", '', 'void runtimeValue;', ''].join(
+            '\n'
+        )
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'runtime.ts'),
+        [
+            'interface RuntimeBridge {',
+            '  readonly ready: boolean;',
+            '}',
+            '',
+            'declare global {',
+            '  var runtimeBridge: RuntimeBridge;',
+            '}',
+            '',
+            'function installRuntimeBridge(): void {',
+            '  globalThis.runtimeBridge = { ready: true };',
+            '}',
+            '',
+            'installRuntimeBridge();',
+            '',
+            'export const runtimeValue = 1;',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'tsconfig.json'),
+        createTsconfig(['main.ts', 'runtime.ts'])
+    );
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.ts'],
+                projectPath: 'tsconfig.json',
+            },
+        ],
+    };
+    await writeFile(
+        path.join(fixtureDirectory, 'tsts.json'),
+        stringifyJsonLosslessly(config, 2)
+    );
+
+    return path.join(fixtureDirectory, 'tsts.json');
+}
+
+async function createLocalStarReExportFixture(): Promise<string> {
+    const fixtureDirectory: string = await mkdtemp(
+        path.join(tmpdir(), 'tsts-star-re-export-fixture-')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'main.tsx'),
+        [
+            "import App from './app';",
+            '',
+            'const rendered = <App />;',
+            'void rendered;',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'app.ts'),
+        [
+            "import { UsedKind, usedValue } from './barrel';",
+            '',
+            'const App = (): void => {',
+            '  usedValue(UsedKind.ACTIVE);',
+            '};',
+            '',
+            'export default App;',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'barrel.ts'),
+        ["export * from './used';", ''].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'used.ts'),
+        [
+            "export const UsedKind = { ACTIVE: 'active' } as const;",
+            'export type UsedKind = (typeof UsedKind)[keyof typeof UsedKind];',
+            '',
+            "export const TypeOnlyValue = { label: 'label' } as const;",
+            'export type TypeOnlyValue = typeof TypeOnlyValue;',
+            '',
+            'export function usedValue(_kind: UsedKind, _metadata?: TypeOnlyValue): void {}',
+            '',
+        ].join('\n')
+    );
+    await writeFile(
+        path.join(fixtureDirectory, 'tsconfig.json'),
+        createTsconfig(['main.tsx', 'app.ts', 'barrel.ts', 'used.ts'], {
+            jsx: 'preserve',
+            module: 'ESNext',
+            moduleResolution: 'Bundler',
+        })
+    );
+    const config: TstsConfig = {
+        workspaces: [
+            {
+                entrypoints: ['main.tsx'],
+                projectPath: 'tsconfig.json',
+            },
+        ],
+    };
+    await writeFile(
+        path.join(fixtureDirectory, 'tsts.json'),
+        stringifyJsonLosslessly(config, 2)
+    );
+
+    return path.join(fixtureDirectory, 'tsts.json');
+}
 
 async function createUnusedCodeFixture(): Promise<string> {
     const fixtureDirectory: string = await mkdtemp(path.join(tmpdir(), 'tsts-unused-fixture-'));
@@ -104,7 +284,10 @@ async function createUnusedCodeFixture(): Promise<string> {
     return path.join(fixtureDirectory, 'tsts.json');
 }
 
-function createTsconfig(files: readonly string[]): string {
+function createTsconfig(
+    files: readonly string[],
+    compilerOptions: Readonly<Record<string, string>> = {}
+): string {
     return stringifyJsonLosslessly(
         {
             compilerOptions: {
@@ -113,6 +296,7 @@ function createTsconfig(files: readonly string[]): string {
                 moduleResolution: 'NodeNext',
                 strict: true,
                 target: 'ES2024',
+                ...compilerOptions,
             },
             files,
         },

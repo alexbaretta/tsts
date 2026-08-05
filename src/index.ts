@@ -333,10 +333,11 @@ interface ImportedSymbolTargets {
 
 interface UnusedCodeGraph {
     readonly declarationById: Map<string, DeclCandidate>;
-    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly declarationEdges: Map<string, DeclUsageEdges>;
     readonly fileEdges: Map<string, FileUsageEdges>;
     readonly fileToDeclarationIds: Map<string, string[]>;
+    readonly globalEdges: FileUsageEdges;
     readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly sourceFilePathSet: Set<string>;
     readonly sourceFiles: readonly ts.SourceFile[];
@@ -355,10 +356,14 @@ async function buildUnusedCodeGraph(input: {
     readonly diagnostics: TstsDiagnostic[];
 }): Promise<UnusedCodeGraph> {
     const declarationById: Map<string, DeclCandidate> = new Map();
-    const declarationBySymbol: Map<ts.Symbol, string> = new Map();
+    const declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets> = new Map();
     const declarationEdges: Map<string, DeclUsageEdges> = new Map();
     const fileEdges: Map<string, FileUsageEdges> = new Map();
     const fileToDeclarationIds: Map<string, string[]> = new Map();
+    const globalEdges: FileUsageEdges = {
+        referencesByType: new Set(),
+        referencesByValue: new Set(),
+    };
     const importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets> = new Map();
     const sourceFilePathSet: Set<string> = new Set();
     const sourceFiles: ts.SourceFile[] = [];
@@ -458,6 +463,13 @@ async function buildUnusedCodeGraph(input: {
                 importTargetsBySymbol,
                 sourceFile,
             });
+            collectGlobalAugmentationReferences({
+                checker: workspace.checker,
+                declarationBySymbol,
+                globalEdges,
+                importTargetsBySymbol,
+                sourceFile,
+            });
 
             for (const declarationId of fileToDeclarationIds.get(sourceFile.fileName) ?? []) {
                 const declaration: DeclCandidate | undefined = declarationById.get(declarationId);
@@ -485,6 +497,7 @@ async function buildUnusedCodeGraph(input: {
         declarationEdges,
         fileEdges,
         fileToDeclarationIds,
+        globalEdges,
         importTargetsBySymbol,
         sourceFilePathSet,
         sourceFiles,
@@ -499,6 +512,7 @@ function computeReachability(input: {
 }): ReachabilityState {
     const reachableTypeDeclarations: Set<string> = new Set();
     const reachableValueDeclarations: Set<string> = new Set();
+    const reachableFileExecutions: Set<string> = new Set();
     const typeDeclarationQueue: string[] = [];
     const valueDeclarationQueue: string[] = [];
 
@@ -525,7 +539,39 @@ function computeReachability(input: {
         if (declaration?.kind.type) {
             queueTypeDeclaration(declarationId);
         }
+
+        if (declaration !== undefined) {
+            queueFileExecution(declaration.filePath);
+        }
     };
+
+    const queueFileExecution = (filePath: string): void => {
+        if (reachableFileExecutions.has(filePath)) {
+            return;
+        }
+
+        reachableFileExecutions.add(filePath);
+        const fileEdges: FileUsageEdges | undefined = input.graph.fileEdges.get(filePath);
+        if (fileEdges === undefined) {
+            return;
+        }
+
+        for (const declarationId of fileEdges.referencesByType) {
+            queueTypeDeclaration(declarationId);
+        }
+
+        for (const declarationId of fileEdges.referencesByValue) {
+            queueValueDeclaration(declarationId);
+        }
+    };
+
+    for (const declarationId of input.graph.globalEdges.referencesByType) {
+        queueTypeDeclaration(declarationId);
+    }
+
+    for (const declarationId of input.graph.globalEdges.referencesByValue) {
+        queueValueDeclaration(declarationId);
+    }
 
     for (const workspace of input.graph.workspaces) {
         for (const entrypoint of workspace.config.entrypoints ?? []) {
@@ -541,19 +587,7 @@ function computeReachability(input: {
                 continue;
             }
 
-            const fileEdges: FileUsageEdges | undefined = input.graph.fileEdges.get(entrypointPath);
-
-            if (fileEdges === undefined) {
-                continue;
-            }
-
-            for (const declarationId of fileEdges.referencesByType) {
-                queueTypeDeclaration(declarationId);
-            }
-
-            for (const declarationId of fileEdges.referencesByValue) {
-                queueValueDeclaration(declarationId);
-            }
+            queueFileExecution(entrypointPath);
         }
     }
 
@@ -585,6 +619,10 @@ function computeReachability(input: {
                 for (const referencedId of edges.referencesByType) {
                     queueTypeDeclaration(referencedId);
                 }
+
+                for (const referencedId of edges.referencesByValue) {
+                    queueValueDeclaration(referencedId);
+                }
             }
         }
     }
@@ -598,7 +636,7 @@ function computeReachability(input: {
 function collectTopLevelDeclarationsFromSourceFile(input: {
     readonly checker: ts.TypeChecker;
     readonly declarationById: Map<string, DeclCandidate>;
-    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly filePath: string;
     readonly sourceFile: ts.SourceFile;
 }): string[] {
@@ -720,7 +758,7 @@ function addTopLevelDeclaration(input: {
     readonly checker: ts.TypeChecker;
     readonly declaration: ts.NamedDeclaration;
     readonly declarationById: Map<string, DeclCandidate>;
-    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly declarationKind: DeclUsageKind;
     readonly declarationName: string;
     readonly declarationNameNode: ts.Identifier;
@@ -750,7 +788,18 @@ function addTopLevelDeclaration(input: {
         });
     }
 
-    input.declarationBySymbol.set(symbol, declarationId);
+    const declarationTargets: ImportedSymbolTargets =
+        input.declarationBySymbol.get(symbol) ?? {
+            referencesByType: new Set(),
+            referencesByValue: new Set(),
+        };
+    if (input.declarationKind.type) {
+        declarationTargets.referencesByType.add(declarationId);
+    }
+    if (input.declarationKind.value) {
+        declarationTargets.referencesByValue.add(declarationId);
+    }
+    input.declarationBySymbol.set(symbol, declarationTargets);
 
     return declarationId;
 }
@@ -889,7 +938,7 @@ function resolveModuleDeclarationIds(input: {
 
 interface ReferenceUsageOptions {
     readonly checker: ts.TypeChecker;
-    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly sourceDeclId?: string | undefined;
     readonly sourceNodes: ts.Node | ts.NodeArray<ts.Node>;
@@ -902,7 +951,7 @@ type UsageKind = 'type' | 'value';
 
 function collectSourceFileEntryReferences(input: {
     readonly checker: ts.TypeChecker;
-    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly fileEdges: Map<string, FileUsageEdges>;
     readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly sourceFile: ts.SourceFile;
@@ -921,6 +970,32 @@ function collectSourceFileEntryReferences(input: {
             sourceNodes: statement,
             usageEdges: fileEdges,
             usageKind: 'value',
+        });
+    }
+}
+
+function collectGlobalAugmentationReferences(input: {
+    readonly checker: ts.TypeChecker;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly globalEdges: FileUsageEdges;
+    readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
+    readonly sourceFile: ts.SourceFile;
+}): void {
+    for (const statement of input.sourceFile.statements) {
+        if (
+            !ts.isModuleDeclaration(statement) ||
+            (statement.flags & ts.NodeFlags.GlobalAugmentation) === 0
+        ) {
+            continue;
+        }
+
+        collectReferenceUsage({
+            checker: input.checker,
+            declarationBySymbol: input.declarationBySymbol,
+            importTargetsBySymbol: input.importTargetsBySymbol,
+            sourceNodes: statement,
+            usageEdges: input.globalEdges,
+            usageKind: 'type',
         });
     }
 }
@@ -950,7 +1025,7 @@ function collectReferenceUsage(input: ReferenceUsageOptions): void {
 
 function visitReferenceNode(input: {
     readonly checker: ts.TypeChecker;
-    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly node: ts.Node;
     readonly sourceDeclId?: string | undefined;
@@ -959,7 +1034,11 @@ function visitReferenceNode(input: {
     readonly usageKind: UsageKind;
 }): void {
     if (ts.isIdentifier(input.node) && !isDeclarationName(input.node)) {
-        const referenceKind: UsageKind = isTypeContext(input.node) ? 'type' : input.usageKind;
+        const referenceKind: UsageKind = isValueReferenceInTypeContext(input.node)
+            ? 'value'
+            : isTypeContext(input.node)
+              ? 'type'
+              : input.usageKind;
         const symbol: ts.Symbol | undefined = input.checker.getSymbolAtLocation(input.node);
 
         if (symbol !== undefined) {
@@ -986,7 +1065,7 @@ function visitReferenceNode(input: {
 
 function addSymbolReference(input: {
     readonly checker: ts.TypeChecker;
-    readonly declarationBySymbol: Map<ts.Symbol, string>;
+    readonly declarationBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly importTargetsBySymbol: Map<ts.Symbol, ImportedSymbolTargets>;
     readonly referenceKind: UsageKind;
     readonly sourceDeclId?: string | undefined;
@@ -998,16 +1077,24 @@ function addSymbolReference(input: {
         (input.symbol.flags & ts.SymbolFlags.Alias) === ts.SymbolFlags.Alias
             ? input.checker.getAliasedSymbol(input.symbol)
             : input.symbol;
-    const declarationId: string | undefined =
+    const declarationTargets: ImportedSymbolTargets | undefined =
         input.declarationBySymbol.get(symbolToUse) ?? input.declarationBySymbol.get(input.symbol);
 
-    if (declarationId !== undefined && declarationId !== input.sourceDeclId) {
-        addDeclarationReference({
-            declarationId,
-            referenceKind: input.referenceKind,
-            targetEdges: input.targetEdges,
-            usageEdges: input.usageEdges,
-        });
+    if (declarationTargets !== undefined) {
+        const targetIds: ReadonlySet<string> =
+            input.referenceKind === 'type'
+                ? declarationTargets.referencesByType
+                : declarationTargets.referencesByValue;
+        for (const declarationId of targetIds) {
+            if (declarationId !== input.sourceDeclId) {
+                addDeclarationReference({
+                    declarationId,
+                    referenceKind: input.referenceKind,
+                    targetEdges: input.targetEdges,
+                    usageEdges: input.usageEdges,
+                });
+            }
+        }
         return;
     }
 
@@ -1821,14 +1908,36 @@ function isTopLevelDeclarationStatement(statement: ts.Statement): boolean {
 }
 
 function isTypeContext(node: ts.Node): boolean {
-    let current: ts.Node | undefined = node;
+    let current: ts.Node | undefined = node.parent;
 
     while (current !== undefined) {
+        if (ts.isTypeQueryNode(current) || ts.isComputedPropertyName(current)) {
+            return false;
+        }
+
         if (ts.isTypeNode(current)) {
             return true;
         }
 
         if (ts.isExpression(current)) {
+            return false;
+        }
+
+        current = current.parent;
+    }
+
+    return false;
+}
+
+function isValueReferenceInTypeContext(node: ts.Node): boolean {
+    let current: ts.Node | undefined = node.parent;
+
+    while (current !== undefined) {
+        if (ts.isTypeQueryNode(current) || ts.isComputedPropertyName(current)) {
+            return true;
+        }
+
+        if (ts.isTypeNode(current) || ts.isExpression(current)) {
             return false;
         }
 
