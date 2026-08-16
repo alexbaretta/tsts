@@ -3,6 +3,9 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
+  "files": [
+    "dist/src"
+  ],
   "bin": {
     "tsts": "./dist/src/cli.js"
   },
@@ -15,15 +18,16 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "check": "pnpm typecheck && pnpm test",
+    "prepare": "tsc -p tsconfig.json",
     "test": "pnpm build && node --test dist/test/**/*.test.js",
     "tsts": "node dist/src/cli.js",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "lossless-json": "^4.3.0"
+    "lossless-json": "^4.3.0",
+    "typescript": "6.0.3"
   },
   "devDependencies": {
-    "@types/node": "25.7.0",
-    "typescript": "6.0.3"
+    "@types/node": "25.7.0"
   }
 }
