@@ -9,6 +9,39 @@ import { stringifyJsonLosslessly } from '../src/lossless-json.js';
 import type { TstsCheckResult, TstsConfig } from '../src/index.js';
 
 describe('unused code rule', (): void => {
+    it('treats exported declarations from public package entrypoints as roots', async () => {
+        const fixtureDirectory: string = await mkdtemp(
+            path.join(tmpdir(), 'tsts-public-entrypoint-fixture-')
+        );
+        await writeFile(
+            path.join(fixtureDirectory, 'index.ts'),
+            [
+                "export const publicValue = 'public';",
+                "const privateValue = 'private';",
+                'void privateValue;',
+            ].join('\n')
+        );
+        await writeFile(path.join(fixtureDirectory, 'tsconfig.json'), createTsconfig(['index.ts']));
+        const config: TstsConfig = {
+            workspaces: [
+                {
+                    projectPath: 'tsconfig.json',
+                    publicEntrypoints: ['index.ts'],
+                },
+            ],
+        };
+        await writeFile(
+            path.join(fixtureDirectory, 'tsts.json'),
+            stringifyJsonLosslessly(config, 2)
+        );
+
+        const result: TstsCheckResult = await checkProject({
+            configPath: path.join(fixtureDirectory, 'tsts.json'),
+        });
+
+        assert.deepEqual(result.diagnostics, []);
+    });
+
     it('reports declarations not reachable from configured entrypoints', async (): Promise<void> => {
         const configPath: string = await createUnusedCodeFixture();
         const result: TstsCheckResult = await checkProject({ configPath });

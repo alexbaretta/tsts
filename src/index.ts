@@ -26,6 +26,7 @@ export interface TstsWorkspaceConfig {
     readonly name?: string | undefined;
     readonly packageName?: string | undefined;
     readonly projectPath: string;
+    readonly publicEntrypoints?: readonly string[] | undefined;
 }
 
 export interface TstsConfig {
@@ -646,6 +647,31 @@ function computeReachability(input: {
             }
 
             queueFileExecution(entrypointPath);
+        }
+
+        for (const entrypoint of workspace.config.publicEntrypoints ?? []) {
+            const entrypointPath: string = path.resolve(workspace.rootPath, entrypoint);
+
+            if (!input.graph.sourceFilePathSet.has(entrypointPath)) {
+                input.diagnostics.push({
+                    filePath: entrypointPath,
+                    message: `Public entrypoint file does not resolve in workspace config: ${entrypoint}`,
+                    ruleId: 'tsts-config',
+                    severity: 'error',
+                });
+                continue;
+            }
+
+            queueFileExecution(entrypointPath);
+            for (const declarationId of input.graph.fileToDeclarationIds.get(entrypointPath) ??
+                []) {
+                if (workspace.exportedTypeDeclarationIds.has(declarationId)) {
+                    queueTypeDeclaration(declarationId);
+                }
+                if (workspace.exportedValueDeclarationIds.has(declarationId)) {
+                    queueValueDeclaration(declarationId);
+                }
+            }
         }
     }
 
@@ -2989,10 +3015,12 @@ function isWorkspaceConfig(value: unknown): value is TstsWorkspaceConfig {
         entrypoints?: unknown;
         packageName?: unknown;
         projectPath?: unknown;
+        publicEntrypoints?: unknown;
     } = value as {
         entrypoints?: unknown;
         packageName?: unknown;
         projectPath?: unknown;
+        publicEntrypoints?: unknown;
     };
 
     if (typeof candidate.projectPath !== 'string') {
@@ -3003,16 +3031,25 @@ function isWorkspaceConfig(value: unknown): value is TstsWorkspaceConfig {
         return false;
     }
 
-    if (candidate.entrypoints === undefined) {
-        return true;
-    }
-
-    if (!Array.isArray(candidate.entrypoints)) {
+    if (candidate.entrypoints !== undefined && !Array.isArray(candidate.entrypoints)) {
         return false;
     }
-
-    return candidate.entrypoints.every(
-        (entrypoint: unknown): boolean => typeof entrypoint === 'string'
+    if (
+        Array.isArray(candidate.entrypoints) &&
+        !candidate.entrypoints.every(
+            (entrypoint: unknown): boolean => typeof entrypoint === 'string'
+        )
+    ) {
+        return false;
+    }
+    if (candidate.publicEntrypoints !== undefined && !Array.isArray(candidate.publicEntrypoints)) {
+        return false;
+    }
+    return (
+        !Array.isArray(candidate.publicEntrypoints) ||
+        candidate.publicEntrypoints.every(
+            (entrypoint: unknown): boolean => typeof entrypoint === 'string'
+        )
     );
 }
 
