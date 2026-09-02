@@ -97,8 +97,37 @@ describe('public union dispatch rule', (): void => {
     const result: TstsCheckResult = await checkProject({ projectPath });
     const diagnostic: TstsDiagnostic = singleDiagnostic(result);
 
-    assert.equal(diagnostic.ruleId, 'public-union-exhaustive-dispatch');
+    assert.equal(diagnostic.ruleId, 'discriminated-union-exhaustive-dispatch');
     assert.match(diagnostic.message, /PaymentRequest\.request_kind/u);
+    assert.match(diagnostic.message, /stored_ach/u);
+  });
+
+  it('rejects non-exhaustive dispatch over a non-exported union', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      interface RawAchPaymentRequest {
+        readonly request_kind: 'raw_ach';
+      }
+
+      interface StoredAchPaymentRequest {
+        readonly request_kind: 'stored_ach';
+      }
+
+      type PaymentRequest =
+        | RawAchPaymentRequest
+        | StoredAchPaymentRequest;
+
+      export function handlePaymentRequest(request: PaymentRequest): string {
+        switch (request.request_kind) {
+          case 'raw_ach':
+            return 'raw';
+        }
+      }
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.equal(diagnostic.ruleId, 'discriminated-union-exhaustive-dispatch');
     assert.match(diagnostic.message, /stored_ach/u);
   });
 
@@ -131,6 +160,85 @@ describe('public union dispatch rule', (): void => {
     const diagnostic: TstsDiagnostic = singleDiagnostic(result);
 
     assert.match(diagnostic.message, /stored_ach/u);
+  });
+
+  it('rejects a catch-all branch that throws', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      export interface RawAchPaymentRequest {
+        readonly request_kind: 'raw_ach';
+      }
+
+      export interface StoredAchPaymentRequest {
+        readonly request_kind: 'stored_ach';
+      }
+
+      // Discriminator: request_kind
+      export type PaymentRequest =
+        | RawAchPaymentRequest
+        | StoredAchPaymentRequest;
+
+      export function handlePaymentRequest(request: PaymentRequest): string {
+        switch (request.request_kind) {
+          case 'raw_ach':
+            return 'raw';
+          case 'stored_ach':
+            return 'stored';
+          default:
+            throw new Error('unsupported payment request');
+        }
+      }
+    `);
+
+    const result: TstsCheckResult = await checkProject({ projectPath });
+    const diagnostic: TstsDiagnostic = singleDiagnostic(result);
+
+    assert.equal(diagnostic.ruleId, 'discriminated-union-exhaustive-dispatch');
+    assert.match(diagnostic.message, /must not use a default clause/u);
+  });
+
+  it('checks discriminated union dispatch in configured workspaces', async (): Promise<void> => {
+    const projectPath: string = await createFixtureProject(`
+      interface RawAchPaymentRequest {
+        readonly request_kind: 'raw_ach';
+      }
+
+      interface StoredAchPaymentRequest {
+        readonly request_kind: 'stored_ach';
+      }
+
+      type PaymentRequest = RawAchPaymentRequest | StoredAchPaymentRequest;
+
+      export function handlePaymentRequest(request: PaymentRequest): string {
+        switch (request.request_kind) {
+          case 'raw_ach':
+            return 'raw';
+        }
+      }
+    `);
+    const configPath: string = path.join(path.dirname(projectPath), 'tsts.json');
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        workspaces: [
+          {
+            entrypoints: ['contract.ts'],
+            name: 'fixture',
+            packageName: 'fixture',
+            projectPath: 'tsconfig.json',
+          },
+        ],
+      }),
+    );
+
+    const result: TstsCheckResult = await checkProject({ configPath });
+
+    assert.equal(
+      result.diagnostics.some(
+        (diagnostic: TstsDiagnostic): boolean =>
+          diagnostic.ruleId === 'discriminated-union-exhaustive-dispatch',
+      ),
+      true,
+    );
   });
 
   it('rejects if dispatch over public union discriminators', async (): Promise<void> => {
